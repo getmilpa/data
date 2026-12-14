@@ -48,16 +48,16 @@
     "milpa": {
       "capability": {
         "id": "persistence",
-        "title": "Persistence with four backends: file, PDO, Doctrine or memory",
+        "title": "Zero-ORM entity persistence over RepositoryInterface: file, SQLite, MySQL, or memory",
         "unlocks": [
           "the token and entity backend that config/app.php chooses"
         ],
         "provides": [
           "data.repository"
         ],
-        "briefing": "This app persists: there are repositories, and the backend is chosen in config/app.php.",
+        "briefing": "Composer library milpa/data is installed and autoloaded (do NOT add to plugin requires). Entities implement Milpa\\Data\\EntityInterface (id(): int|string|null, toArray(): array, static fromArray(array $row): static). Repositories implement Milpa\\Data\\RepositoryInterface<T>: find(int|string $id): ?T, save(T $entity): int|string, delete(int|string $id): void, all(): list<T>, nextId(): int|string, query(array $criteria): list<T> (strict equality); paged reads via Milpa\\Data\\PagesResults::page(array $criteria, int $limit, int $offset = 0). Build in Plugin::boot() via Milpa\\Data\\RepositoryFactory::fromConfig($storage, Entity::class) (driver: file, sqlite, mysql, or memory); tests use new Milpa\\Data\\InMemoryRepository(Entity::class).",
         "contracts": {
-          "data.repository": "Milpa\\Data\\FileRepository"
+          "data.repository": "Milpa\\Data\\RepositoryInterface"
         }
       }
     }
