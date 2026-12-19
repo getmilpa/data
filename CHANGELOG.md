@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/getmilpa/data/compare/v0.4.0...v0.4.1) (2026-12-19)
+
+### Bug Fixes
+
+* Run the release guard directly when Release Please creates a release and exclude the publishing run from the wait.
+* Reject incomplete checks or active workflows when the release guard times out.
+
 ## [0.4.0](https://github.com/getmilpa/data/compare/v0.3.3...v0.4.0) (2026-12-14)
 
 
