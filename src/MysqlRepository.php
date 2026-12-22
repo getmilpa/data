@@ -72,6 +72,29 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
     }
 
     /**
+     * Read existing rows for a dry run without creating a database or table on first lookup.
+     *
+     * @internal
+     *
+     * @return RepositoryInterface<T>
+     */
+    public function forMigrationPreview(): RepositoryInterface
+    {
+        if ($this->pdo !== null) {
+            return $this;
+        }
+
+        $reader = clone $this;
+        $reader->pdo = $this->connect();
+        $exists = $reader->run(
+            'SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = :name',
+            ['name' => $this->table],
+        )->fetchColumn();
+
+        return $exists === false ? new InMemoryRepository($this->entityClass) : $reader;
+    }
+
+    /**
      * The entity stored under `$id`, or `null` when no entity is stored under it.
      *
      * @return T|null
@@ -363,24 +386,7 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
             return $this->pdo;
         }
 
-        if (!\extension_loaded('pdo_mysql')) {
-            throw MysqlRepositoryException::extensionMissing();
-        }
-
-        $dsn = str_contains($this->dsn, 'charset=')
-            ? $this->dsn
-            : rtrim($this->dsn, ';') . ';charset=utf8mb4';
-
-        try {
-            $pdo = new \PDO($dsn, $this->user, $this->password, [
-                \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
-                \PDO::ATTR_EMULATE_PREPARES => false,
-                \PDO::ATTR_TIMEOUT => 5,
-            ]);
-        } catch (\PDOException $e) {
-            throw MysqlRepositoryException::unreachable($this->dsn, $e);
-        }
-
+        $pdo = $this->connect();
         $pdo->exec(
             "CREATE TABLE IF NOT EXISTS `{$this->table}` ("
             . 'seq BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, '
@@ -390,5 +396,26 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
         );
 
         return $this->pdo = $pdo;
+    }
+
+    private function connect(): \PDO
+    {
+        if (!\extension_loaded('pdo_mysql')) {
+            throw MysqlRepositoryException::extensionMissing();
+        }
+
+        $dsn = str_contains($this->dsn, 'charset=')
+            ? $this->dsn
+            : rtrim($this->dsn, ';') . ';charset=utf8mb4';
+
+        try {
+            return new \PDO($dsn, $this->user, $this->password, [
+                \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+                \PDO::ATTR_EMULATE_PREPARES => false,
+                \PDO::ATTR_TIMEOUT => 5,
+            ]);
+        } catch (\PDOException $e) {
+            throw MysqlRepositoryException::unreachable($this->dsn, $e);
+        }
     }
 }

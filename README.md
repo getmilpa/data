@@ -88,6 +88,17 @@ All four implement the same six-method `RepositoryInterface` (`find()`, `save()`
 (`RepositoryContractTestCase`) so behavior — id assignment, equality querying, insertion order
 of `all()`, isolation between entities — never drifts between backends.
 
+## Concurrency boundary
+
+`RepositoryInterface` provides atomicity for each individual `save()`. It provides no
+multi-entity transaction and holds no lock across a read-compute-write cycle. Two processes can
+read the same recent articles, choose the same next slot and each complete a valid save.
+
+For a compound operation on SQLite, use the optional [`milpa/sql` v0.3.0](https://github.com/getmilpa/sql/tree/v0.3.0)
+`Milpa\Sql\TransactionalRepository`. Bind every participating repository to the same `PdoConnection`
+and start its outer `immediateTransaction()` **before the first read**. Compute the decision and
+perform the writes inside that callback. This reserves the SQLite writer for the whole operation.
+
 ## Choosing a backend
 
 Because all four backends honor the same contract, **the backend is one config line**.
@@ -104,10 +115,9 @@ $repo = RepositoryFactory::fromConfig([
 ], Article::class);
 ```
 
-Change `'file'` to `'sqlite'` and the same entities land in a real database file. Change it to
-`'mysql'` and they land on a server. **No other line of code moves** — `find()`, `save()`,
-`query()` and everything else behave identically, because the factory adds zero semantics: each
-driver delegates straight to the backend's own constructor.
+Changing `driver` and its location directs future reads and writes to the new backend. Existing
+rows stay in the original store. [Migrate the data](#migrating-data-between-backends-file--sqlite--mysql)
+before switching the configuration.
 
 | `driver` | Its keys | Example |
 |----------|----------|---------|
@@ -143,6 +153,48 @@ $this->container->registerService(
 Misconfiguration teaches instead of failing raw: a missing or unknown `driver` throws an error
 naming the four valid values, and a driver missing its key (`file` without `path`, `mysql`
 without `dsn`) names the exact key with a copy-pasteable example.
+
+## Migrating data between backends (`file` → `sqlite` / `mysql`)
+
+Pause writers, back up both stores and run the migration once per entity class. The example uses
+the `Article` class above, available through the application's autoloader, and an existing JSON
+collection. Run it from the application root. Inspect the preview before committing the copy.
+
+```php
+use Milpa\Data\RepositoryMigrator;
+
+require __DIR__ . '/vendor/autoload.php';
+
+$source = ['driver' => 'file', 'path' => __DIR__ . '/var/articles.json'];
+$target = ['driver' => 'sqlite', 'path' => __DIR__ . '/var/app.sqlite'];
+$plan = RepositoryMigrator::fromConfigs($source, $target, Article::class, dryRun: true);
+print_r($plan->toArray());
+if (!in_array('--copy', $argv, true)) {
+    return;
+}
+
+$first = RepositoryMigrator::fromConfigs($source, $target, Article::class);
+$again = RepositoryMigrator::fromConfigs($source, $target, Article::class);
+if ($again->copied !== 0 || $again->skipped !== $first->total()) {
+    throw new RuntimeException('The second pass did not find every source ID.');
+}
+printf("Copied %d, skipped %d. Verified %d IDs.\n", $first->copied, $first->skipped, $again->skipped);
+```
+
+Save this as `migrate.php`. Run `php migrate.php` first, then `php migrate.php --copy`. For MySQL,
+replace `$target` with the `mysql` storage block above, using your application's credentials.
+Check the records before switching the live configuration. An ID match alone says nothing about
+whether both copies hold the same content.
+
+- `dryRun: true` reports the planned IDs and calls no `save()`. It leaves missing SQL tables absent.
+- New IDs retain their type and source insertion order. Existing IDs stay in place and are skipped
+  by default. Use `overwrite: true` to replace matching rows, including unchanged ones.
+- The migrator reads `all()` into memory and rejects a null ID before the first save. Each save
+  commits independently. A failure can leave a partial copy. Keep the source and rerun to finish.
+- `fromConfigs()` rejects aliases of the same local file or the same MySQL endpoint and database,
+  ignoring credentials and charset. Use local filesystem paths. DNS aliases are outside this check.
+- For `memory` or SQLite `:memory:` use `RepositoryMigrator::migrate($sourceRepo, $targetRepo)` with
+  live instances. It rejects the same object. Callers must ensure distinct objects use distinct stores.
 
 ## Requirements
 

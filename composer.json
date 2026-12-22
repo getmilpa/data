@@ -55,7 +55,7 @@
         "provides": [
           "data.repository"
         ],
-        "briefing": "Composer library milpa/data is installed and autoloaded (do NOT add to plugin requires). Entities implement Milpa\\Data\\EntityInterface (id(): int|string|null, toArray(): array, static fromArray(array $row): static). Repositories implement Milpa\\Data\\RepositoryInterface<T>: find(int|string $id): ?T, save(T $entity): int|string, delete(int|string $id): void, all(): list<T>, nextId(): int|string, query(array $criteria): list<T> (strict equality); paged reads via Milpa\\Data\\PagesResults::page(array $criteria, int $limit, int $offset = 0). Build in Plugin::boot() via Milpa\\Data\\RepositoryFactory::fromConfig($storage, Entity::class) (driver: file, sqlite, mysql, or memory); tests use new Milpa\\Data\\InMemoryRepository(Entity::class).",
+        "briefing": "Use Milpa\\Data\\EntityInterface (id, toArray, fromArray) and RepositoryFactory::fromConfig($storage, Entity::class) for file, sqlite, mysql or memory. RepositoryInterface supports find, save, delete, all, nextId and strict query. Use PagesResults::page for paging. Each save is atomic. For compound SQLite read-compute-write use milpa/sql v0.3.0 TransactionalRepository with immediateTransaction(). Before switching storage, preview RepositoryMigrator::fromConfigs($source, $target, Entity::class, dryRun: true), then copy. Existing IDs are skipped unless overwrite is true.",
         "contracts": {
           "data.repository": "Milpa\\Data\\RepositoryInterface"
         }
