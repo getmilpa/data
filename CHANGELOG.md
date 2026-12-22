@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/getmilpa/data/compare/v0.4.1...v0.5.0) (2026-12-22)
+
+
+### Features
+
+* **data:** preview and migrate repository rows by original ID ([#29](https://github.com/getmilpa/data/issues/29)) ([e886a1e](https://github.com/getmilpa/data/commit/e886a1e6bf4720155d0ac851348c10772a4c06ad))
+
 ## [0.4.1](https://github.com/getmilpa/data/compare/v0.4.0...v0.4.1) (2026-12-19)
 
 ### Bug Fixes
