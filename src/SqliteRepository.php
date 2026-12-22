@@ -49,7 +49,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
 {
     private ?\PDO $pdo = null;
 
-    /** The table rows of `$entityClass` live in — see {@see self::tableFor()} for the derivation. */
+    /** The table rows of `$entityClass` live in — see {@see SqlDocumentTable::nameFor()} for the derivation. */
     private readonly string $table;
 
     /**
@@ -60,7 +60,33 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         private readonly string $dbPath,
         private readonly string $entityClass,
     ) {
-        $this->table = self::tableFor($entityClass);
+        $this->table = SqlDocumentTable::nameFor($entityClass);
+    }
+
+    /**
+     * Read existing rows for a dry run without creating a database or table on first lookup.
+     *
+     * @internal
+     *
+     * @return RepositoryInterface<T>
+     */
+    public function forMigrationPreview(): RepositoryInterface
+    {
+        if ($this->pdo !== null) {
+            return $this;
+        }
+        if (!is_file($this->dbPath)) {
+            return new InMemoryRepository($this->entityClass);
+        }
+
+        $reader = clone $this;
+        $reader->pdo = $this->connect(readOnly: true);
+        $exists = $reader->run(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :name COLLATE NOCASE",
+            ['name' => $this->table],
+        )->fetchColumn();
+
+        return $exists === false ? new InMemoryRepository($this->entityClass) : $reader;
     }
 
     /**
@@ -95,7 +121,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         $pdo->exec('BEGIN IMMEDIATE');
 
         try {
-            $id = $entity->id() ?? $this->nextIdFrom($this->storedIds());
+            $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIds());
 
             $row = $entity->toArray();
             $row['id'] = $id;
@@ -152,7 +178,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function nextId(): int
     {
-        return $this->nextIdFrom($this->storedIds());
+        return SqlDocumentTable::nextIdFrom($this->storedIds());
     }
 
     /**
@@ -170,7 +196,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     {
         $matches = array_filter(
             array_map($this->decode(...), $this->docs()),
-            fn (array $row): bool => $this->matches($row, $criteria),
+            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
         );
 
         return array_values(array_map($this->hydrate(...), $matches));
@@ -203,7 +229,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
 
         $matches = array_values(array_filter(
             array_map($this->decode(...), $this->docs()),
-            fn (array $row): bool => $this->matches($row, $criteria),
+            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
         ));
 
         return array_map($this->hydrate(...), \array_slice($matches, $offset, $limit));
@@ -245,49 +271,6 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         if ($offset < 0) {
             throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
         }
-    }
-
-    /**
-     * The table name for `$entityClass`: snake_case of the short class name (an underscore before
-     * every uppercase letter after the first, then lowercased) plus `_` and the crc32 of the
-     * fully-qualified name — so same-named classes from different namespaces never collide within
-     * one database file.
-     */
-    private static function tableFor(string $entityClass): string
-    {
-        $short = substr((string) strrchr('\\' . $entityClass, '\\'), 1);
-
-        return strtolower((string) preg_replace('/(?<!^)[A-Z]/', '_$0', $short)) . '_' . hash('crc32b', $entityClass);
-    }
-
-    /**
-     * @param list<string> $ids ids as stored — their TEXT form
-     */
-    private function nextIdFrom(array $ids): int
-    {
-        $intIds = [];
-        foreach ($ids as $id) {
-            if ((string) (int) $id === $id) {
-                $intIds[] = (int) $id;
-            }
-        }
-
-        return $intIds === [] ? 1 : max($intIds) + 1;
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     * @param array<string,mixed> $criteria
-     */
-    private function matches(array $row, array $criteria): bool
-    {
-        foreach ($criteria as $key => $value) {
-            if (!array_key_exists($key, $row) || $row[$key] !== $value) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     /**
@@ -373,6 +356,19 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
             return $this->pdo;
         }
 
+        $pdo = $this->connect(readOnly: false);
+        $pdo->exec(
+            "CREATE TABLE IF NOT EXISTS \"{$this->table}\" ("
+            . 'seq INTEGER PRIMARY KEY AUTOINCREMENT, '
+            . 'id TEXT NOT NULL UNIQUE, '
+            . 'doc TEXT NOT NULL)',
+        );
+
+        return $this->pdo = $pdo;
+    }
+
+    private function connect(bool $readOnly): \PDO
+    {
         if (!\extension_loaded('pdo_sqlite')) {
             throw new \RuntimeException(
                 "SqliteRepository needs the PHP extension 'pdo_sqlite', which is not loaded." . PHP_EOL
@@ -387,7 +383,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         // The failure is handled right below, with a message naming the
         // directory and what to do about it; PHP's own warning adds nothing
         // and reaches a log the caller may never read.
-        if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+        if (!$readOnly && !is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
             throw new \RuntimeException(
                 "Unable to create database directory: {$dir}" . PHP_EOL
                 . 'Why it matters: SQLite keeps the whole database in one file, and that file cannot exist until its directory does.' . PHP_EOL
@@ -395,10 +391,15 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
             );
         }
 
+        $options = [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION];
+        if ($readOnly) {
+            $options += \PHP_VERSION_ID >= 80400
+                ? [\Pdo\Sqlite::ATTR_OPEN_FLAGS => \Pdo\Sqlite::OPEN_READONLY]
+                : [\PDO::SQLITE_ATTR_OPEN_FLAGS => \PDO::SQLITE_OPEN_READONLY];
+        }
+
         try {
-            $pdo = new \PDO('sqlite:' . $this->dbPath, null, null, [
-                \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
-            ]);
+            $pdo = new \PDO('sqlite:' . $this->dbPath, null, null, $options);
         } catch (\PDOException $e) {
             throw new \RuntimeException(
                 "Unable to open SQLite database: {$this->dbPath} ({$e->getMessage()})" . PHP_EOL
@@ -412,13 +413,6 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         // Wait for a concurrent writer's lock instead of failing instantly with SQLITE_BUSY.
         $pdo->exec('PRAGMA busy_timeout = 5000');
 
-        $pdo->exec(
-            "CREATE TABLE IF NOT EXISTS \"{$this->table}\" ("
-            . 'seq INTEGER PRIMARY KEY AUTOINCREMENT, '
-            . 'id TEXT NOT NULL UNIQUE, '
-            . 'doc TEXT NOT NULL)',
-        );
-
-        return $this->pdo = $pdo;
+        return $pdo;
     }
 }
