@@ -49,7 +49,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
 {
     private ?\PDO $pdo = null;
 
-    /** The table rows of `$entityClass` live in — see {@see self::tableFor()} for the derivation. */
+    /** The table rows of `$entityClass` live in — see {@see SqlDocumentTable::nameFor()} for the derivation. */
     private readonly string $table;
 
     /**
@@ -60,7 +60,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         private readonly string $dbPath,
         private readonly string $entityClass,
     ) {
-        $this->table = self::tableFor($entityClass);
+        $this->table = SqlDocumentTable::nameFor($entityClass);
     }
 
     /**
@@ -95,7 +95,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         $pdo->exec('BEGIN IMMEDIATE');
 
         try {
-            $id = $entity->id() ?? $this->nextIdFrom($this->storedIds());
+            $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIds());
 
             $row = $entity->toArray();
             $row['id'] = $id;
@@ -152,7 +152,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function nextId(): int
     {
-        return $this->nextIdFrom($this->storedIds());
+        return SqlDocumentTable::nextIdFrom($this->storedIds());
     }
 
     /**
@@ -170,7 +170,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     {
         $matches = array_filter(
             array_map($this->decode(...), $this->docs()),
-            fn (array $row): bool => $this->matches($row, $criteria),
+            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
         );
 
         return array_values(array_map($this->hydrate(...), $matches));
@@ -203,7 +203,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
 
         $matches = array_values(array_filter(
             array_map($this->decode(...), $this->docs()),
-            fn (array $row): bool => $this->matches($row, $criteria),
+            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
         ));
 
         return array_map($this->hydrate(...), \array_slice($matches, $offset, $limit));
@@ -245,49 +245,6 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         if ($offset < 0) {
             throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
         }
-    }
-
-    /**
-     * The table name for `$entityClass`: snake_case of the short class name (an underscore before
-     * every uppercase letter after the first, then lowercased) plus `_` and the crc32 of the
-     * fully-qualified name — so same-named classes from different namespaces never collide within
-     * one database file.
-     */
-    private static function tableFor(string $entityClass): string
-    {
-        $short = substr((string) strrchr('\\' . $entityClass, '\\'), 1);
-
-        return strtolower((string) preg_replace('/(?<!^)[A-Z]/', '_$0', $short)) . '_' . hash('crc32b', $entityClass);
-    }
-
-    /**
-     * @param list<string> $ids ids as stored — their TEXT form
-     */
-    private function nextIdFrom(array $ids): int
-    {
-        $intIds = [];
-        foreach ($ids as $id) {
-            if ((string) (int) $id === $id) {
-                $intIds[] = (int) $id;
-            }
-        }
-
-        return $intIds === [] ? 1 : max($intIds) + 1;
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     * @param array<string,mixed> $criteria
-     */
-    private function matches(array $row, array $criteria): bool
-    {
-        foreach ($criteria as $key => $value) {
-            if (!array_key_exists($key, $row) || $row[$key] !== $value) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     /**
