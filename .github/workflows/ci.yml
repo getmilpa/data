@@ -25,20 +25,23 @@ jobs:
     # MysqlRepository's tests are integration tests: without a server they skip,
     # and 22 of the suite's 93 tests were skipping on every run — the repository
     # this package exists to publish was never exercised in CI.
-    services:
-      mysql:
-        image: mysql:8.0
-        env:
-          MYSQL_ROOT_PASSWORD: root
-          MYSQL_DATABASE: milpa_data_test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=20
+    # Without the DSN they skip too, so the step that waits for the server and the suite read the same three.
+    env:
+      MILPA_DATA_MYSQL_DSN: 'mysql:host=127.0.0.1;port=3306;dbname=milpa_data_test'
+      MILPA_DATA_MYSQL_USER: root
+      MILPA_DATA_MYSQL_PASSWORD: root
     steps:
+      # A `services:` container has to be healthy before the first step runs, and that was 25 s of every job.
+      # Nothing needs the server until PHPUnit, so it gets ready while the other steps run.
+      - name: Start MySQL beside the next steps
+        run: |
+          start() {
+            for _ in 1 2 3; do docker pull --quiet mysql:8.0 && break; sleep 5; done
+            docker run --detach --name milpa-mysql --publish 127.0.0.1:3306:3306 --tmpfs /var/lib/mysql \
+              --env MYSQL_ROOT_PASSWORD=root --env MYSQL_DATABASE=milpa_data_test mysql:8.0
+          }
+          start > "$RUNNER_TEMP/mysql.log" 2>&1 < /dev/null &
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup PHP
@@ -86,11 +89,32 @@ jobs:
       - name: PHPStan
         run: vendor/bin/phpstan analyse src --no-progress
 
+      # Not a ping: the server can be healthy without the schema the tests use, so this selects it as they do.
+      - name: Wait until MySQL answers with the schema of the tests
+        run: |
+          limit=$((SECONDS + 120))
+          while [ "$SECONDS" -lt "$limit" ]; do
+            if answer=$(php -r '
+              try {
+                  $pdo = new PDO((string) getenv("MILPA_DATA_MYSQL_DSN"), getenv("MILPA_DATA_MYSQL_USER") ?: null, getenv("MILPA_DATA_MYSQL_PASSWORD") ?: null, [PDO::ATTR_TIMEOUT => 5]);
+                  $schema = $pdo->query("SELECT DATABASE()")->fetchColumn();
+                  echo "schema selected: ", var_export($schema, true);
+                  exit($schema === "milpa_data_test" ? 0 : 1);
+              } catch (Throwable $error) {
+                  echo $error->getMessage();
+                  exit(1);
+              }'); then
+              echo "MySQL answers, $answer"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::MySQL is not ready for the tests: $answer"
+          cat "$RUNNER_TEMP/mysql.log"
+          docker logs --tail 50 milpa-mysql || true
+          exit 1
+
       - name: PHPUnit + coverage floor
-        env:
-          MILPA_DATA_MYSQL_DSN: 'mysql:host=127.0.0.1;port=3306;dbname=milpa_data_test'
-          MILPA_DATA_MYSQL_USER: root
-          MILPA_DATA_MYSQL_PASSWORD: root
         run: |
           # Two SQLite tests make 10,000 commits each, and on a disk every commit waits for it. In memory the
           # same tests take 1 s instead of more than a minute. Without /dev/shm the disk is used, as before.
@@ -104,3 +128,7 @@ jobs:
 
       - name: Attribution gate
         run: php tools/verify-attribution.php
+
+      - name: Remove MySQL
+        if: always()
+        run: docker rm --force milpa-mysql || true
