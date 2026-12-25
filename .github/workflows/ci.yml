@@ -92,6 +92,10 @@ jobs:
           MILPA_DATA_MYSQL_USER: root
           MILPA_DATA_MYSQL_PASSWORD: root
         run: |
+          # Two SQLite tests make 10,000 commits each, and on a disk every commit waits for it. In memory the
+          # same tests take 1 s instead of more than a minute. Without /dev/shm the disk is used, as before.
+          if [ -d /dev/shm ] && [ -w /dev/shm ]; then export TMPDIR=/dev/shm; fi
+          echo "temporary files in ${TMPDIR:-/tmp}"
           vendor/bin/phpunit --testsuite Data --coverage-clover=build/clover.xml
           php tools/coverage-floor.php build/clover.xml 92
 
