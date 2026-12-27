@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/getmilpa/data/compare/v0.5.0...v0.6.0) (2026-12-27)
+
+
+### Features
+
+* **repository:** emit committed write events via ObservingRepository ([2e1e324](https://github.com/getmilpa/data/commit/2e1e3247063c7f683bd8ec4a75003b80a308c56d))
+
 ## [0.5.0](https://github.com/getmilpa/data/compare/v0.4.1...v0.5.0) (2026-12-22)
 
 
