@@ -53,15 +53,19 @@ final class RepositoryFactory
      *
      * @template T of EntityInterface
      *
-     * @param array<string, mixed> $storage     the app's nested `storage` config block
-     * @param class-string<T>      $entityClass the entity class the repository is bound to
+     * @param array<string, mixed>        $storage     the app's nested `storage` config block
+     * @param class-string<T>             $entityClass the entity class the repository is bound to
+     * @param WriteObserverInterface|null $observer    optional write observer; when provided, wraps the backend in {@see ObservingRepository}
      *
      * @return RepositoryInterface<T>
      *
      * @throws \InvalidArgumentException when the driver is missing or unknown, or a driver-specific required key is absent
      */
-    public static function fromConfig(array $storage, string $entityClass): RepositoryInterface
-    {
+    public static function fromConfig(
+        array $storage,
+        string $entityClass,
+        ?WriteObserverInterface $observer = null,
+    ): RepositoryInterface {
         $driver = $storage['driver'] ?? null;
 
         if ($driver === null || $driver === '') {
@@ -73,7 +77,7 @@ final class RepositoryFactory
             );
         }
 
-        return match ($driver) {
+        $repository = match ($driver) {
             'file' => new FileRepository(
                 self::requiredString($storage, 'path', 'file', "'path' => '/var/data/<collection>.json' — the JSON collection file"),
                 $entityClass,
@@ -103,6 +107,10 @@ final class RepositoryFactory
                 . self::VALID_DRIVERS,
             ),
         };
+
+        return $observer !== null
+            ? new ObservingRepository($repository, $entityClass, $observer)
+            : $repository;
     }
 
     /**
