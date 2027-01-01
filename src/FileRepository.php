@@ -35,6 +35,8 @@ namespace Milpa\Data;
  */
 final class FileRepository implements AtomicRepository, PagesResults
 {
+    private bool $inTransition = false;
+
     /**
      * @param string          $file        path to the JSON collection file; its directory is created on first save if missing
      * @param class-string<T> $entityClass the entity class rows are rehydrated into via `fromArray()`
@@ -52,6 +54,7 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function find(int|string $id): ?EntityInterface
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $row = $this->load()[$id] ?? null;
 
         return $row === null ? null : EntityDocument::hydrate($this->entityClass, $row);
@@ -68,6 +71,8 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         /** @var int|string */
         return $this->mutate(static function (array $rows) use ($entity): array {
             $id = $entity->id() ?? EntityDocument::nextIntId($rows);
@@ -83,6 +88,8 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function delete(int|string $id): void
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         $this->mutate(static function (array $rows) use ($id): array {
             unset($rows[$id]);
 
@@ -92,8 +99,12 @@ final class FileRepository implements AtomicRepository, PagesResults
 
     /**
      * Atomically reads one entity by `$id`, invokes `$transition`, and persists only if it returns
-     * a replacement entity — all inside one exclusive `flock` cycle. Returning `null` skips writing
-     * the file completely.
+     * a replacement entity — all inside one exclusive `flock` cycle.
+     *
+     * On an existing file, returning `null` skips writing completely (bytes and mtime untouched).
+     * When the collection file does not yet exist, `transition()` creates the empty file before
+     * taking `flock(LOCK_EX)` so concurrent insert-if-absent callers serialize on the same inode;
+     * returning `null` writes zero bytes (an empty file reads back as an empty collection).
      *
      * @param callable(T|null): (T|null) $transition
      *
@@ -101,24 +112,44 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function transition(int|string $id, callable $transition): ?EntityInterface
     {
-        return $this->mutate(function (array $rows) use ($id, $transition): array {
-            $current = isset($rows[$id]) ? EntityDocument::hydrate($this->entityClass, $rows[$id]) : null;
-            $next = $transition($current);
-            if ($next === null) {
-                return [null, null];
-            }
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
 
-            $validated = EntityDocument::validateTransition($next, $this->entityClass, $id, $current);
-            $rows[$id] = EntityDocument::prepareRow($validated, $id);
+        try {
+            return $this->mutate(function (array $rows) use ($id, $transition): array {
+                $current = null;
+                $storedId = null;
+                if (isset($rows[$id])) {
+                    $current = EntityDocument::hydrate($this->entityClass, $rows[$id]);
+                    $storedId = EntityDocument::requireStoredId($current);
+                    EntityDocument::assertKeyMatchesStoredId($id, $storedId);
+                }
 
-            return [$rows, $validated];
-        });
+                $next = $transition($current);
+                if ($next === null) {
+                    return [null, null];
+                }
+
+                [$snapshotRow, , $persisted] = EntityDocument::snapshotTransition(
+                    $next,
+                    $this->entityClass,
+                    $id,
+                    $storedId,
+                );
+                $rows[$id] = $snapshotRow;
+
+                return [$rows, $persisted];
+            });
+        } finally {
+            $this->inTransition = false;
+        }
     }
 
     /**
      * Atomically reads all stored entities in insertion order, invokes `$transition` for each, and
      * persists only those returning a replacement entity — all inside one exclusive `flock` cycle.
-     * Returning `null` for every entity skips writing the file completely.
+     * Returning `null` for every entity skips writing the file completely; an absent file returns
+     * `[]` without creating a file.
      *
      * @param callable(T): (T|null) $transition
      *
@@ -126,22 +157,29 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function transitionAll(callable $transition): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         if (!is_file($this->file)) {
             return [];
         }
 
-        return $this->mutate(function (array $rows) use ($transition): array {
-            [$updates, $transitioned] = EntityDocument::transitionRowMap($rows, $this->entityClass, $transition);
-            if ($updates === []) {
-                return [null, []];
-            }
+        $this->inTransition = true;
 
-            foreach ($updates as $key => $row) {
-                $rows[$key] = $row;
-            }
+        try {
+            return $this->mutate(function (array $rows) use ($transition): array {
+                [$updates, $transitioned] = EntityDocument::transitionRowMap($rows, $this->entityClass, $transition);
+                if ($updates === []) {
+                    return [null, []];
+                }
 
-            return [$rows, $transitioned];
-        });
+                foreach ($updates as $key => $row) {
+                    $rows[$key] = $row;
+                }
+
+                return [$rows, $transitioned];
+            });
+        } finally {
+            $this->inTransition = false;
+        }
     }
 
     /**
@@ -152,6 +190,8 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function all(): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return EntityDocument::hydrateAll($this->entityClass, $this->load());
     }
 
@@ -161,6 +201,8 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function nextId(): int
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return EntityDocument::nextIntId($this->load());
     }
 
@@ -173,6 +215,8 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function query(array $criteria): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return EntityDocument::queryEntities($this->entityClass, $this->load(), $criteria);
     }
 
@@ -189,6 +233,8 @@ final class FileRepository implements AtomicRepository, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return EntityDocument::pageEntities($this->entityClass, $this->load(), $criteria, $limit, $offset);
     }
 
@@ -213,7 +259,7 @@ final class FileRepository implements AtomicRepository, PagesResults
                 throw new \RuntimeException("Unable to lock data file: {$this->file}");
             }
 
-            return $this->decode((string) stream_get_contents($handle));
+            return $this->decode($this->readLocked($handle));
         } finally {
             flock($handle, LOCK_UN);
             fclose($handle);
@@ -251,11 +297,11 @@ final class FileRepository implements AtomicRepository, PagesResults
                 throw new \RuntimeException("Unable to lock data file: {$this->file}");
             }
 
-            rewind($handle);
-            [$rows, $result] = $mutation($this->decode((string) stream_get_contents($handle)));
+            $originalRaw = $this->readLocked($handle);
+            [$rows, $result] = $mutation($this->decode($originalRaw));
 
             if ($rows !== null) {
-                $this->writeLocked($handle, $rows);
+                $this->writeLocked($handle, $rows, $originalRaw);
             }
 
             return $result;
@@ -266,29 +312,129 @@ final class FileRepository implements AtomicRepository, PagesResults
     }
 
     /**
-     * Encodes and writes `$rows` to an already exclusively-locked file handle.
+     * Reads the full contents of an already-locked file handle from byte 0.
+     *
+     * @param resource $handle
+     */
+    private function readLocked($handle): string
+    {
+        if (!rewind($handle)) {
+            throw new \RuntimeException("Unable to rewind data file: {$this->file}");
+        }
+
+        $raw = stream_get_contents($handle);
+        if ($raw === false) {
+            throw new \RuntimeException("Unable to read data file: {$this->file}");
+        }
+
+        return $raw;
+    }
+
+    /**
+     * Encodes and writes `$rows` to an already exclusively-locked file handle, verifying complete
+     * byte delivery and restoring `$originalRaw` on any short write or flush error.
      *
      * @param resource                                $handle
      * @param array<int|string, array<string, mixed>> $rows
      */
-    private function writeLocked($handle, array $rows): void
+    private function writeLocked($handle, array $rows, string $originalRaw): void
     {
         // Encode BEFORE truncating: if encoding throws, the file stays byte-untouched.
         $json = EntityDocument::encodeJson($rows, pretty: true);
 
-        ftruncate($handle, 0);
-        rewind($handle);
-        fwrite($handle, $json);
-        fflush($handle);
+        if (!@ftruncate($handle, 0) || !@rewind($handle)) {
+            throw new \RuntimeException("Unable to prepare data file for write: {$this->file}");
+        }
+
+        if (!$this->writeAll($handle, $json)) {
+            $this->restoreOriginal($handle, $originalRaw);
+
+            throw new \RuntimeException("Unable to write complete data file: {$this->file}");
+        }
     }
 
     /**
+     * Writes every byte of `$bytes`, flushes, and confirms the resulting file size matches.
+     *
+     * @param resource $handle
+     */
+    private function writeAll($handle, string $bytes): bool
+    {
+        $total = \strlen($bytes);
+        $written = 0;
+
+        while ($written < $total) {
+            $chunk = @fwrite($handle, substr($bytes, $written));
+            if ($chunk === false || $chunk === 0) {
+                return false;
+            }
+            $written += $chunk;
+        }
+
+        if (!@fflush($handle)) {
+            return false;
+        }
+
+        $stat = fstat($handle);
+
+        return $stat !== false && $stat['size'] === $total;
+    }
+
+    /**
+     * Best-effort byte-for-byte restoration of `$originalRaw` after a short write or flush failure.
+     *
+     * @param resource $handle
+     */
+    private function restoreOriginal($handle, string $originalRaw): void
+    {
+        if (!@ftruncate($handle, 0) || !@rewind($handle)) {
+            return;
+        }
+
+        if ($originalRaw !== '') {
+            $this->writeAll($handle, $originalRaw);
+        } else {
+            @fflush($handle);
+        }
+    }
+
+    /**
+     * Decodes collection JSON, reserving `[]` strictly for an empty file and failing closed on
+     * truncated, non-JSON, or structurally malformed contents.
+     *
      * @return array<int|string, array<string,mixed>>
      */
     private function decode(string $json): array
     {
-        $data = json_decode($json, true);
+        if (trim($json) === '') {
+            return [];
+        }
 
-        return is_array($data) ? $data : [];
+        try {
+            $data = json_decode($json, true, 512, \JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new \RuntimeException(
+                "Corrupt JSON in data file '{$this->file}': {$e->getMessage()}",
+                0,
+                $e,
+            );
+        }
+
+        if (!\is_array($data)) {
+            throw new \RuntimeException(
+                "Corrupt JSON in data file '{$this->file}': expected a JSON object or array.",
+            );
+        }
+
+        foreach ($data as $key => $row) {
+            if (!\is_array($row)) {
+                throw new \RuntimeException(
+                    "Corrupt row '{$key}' in data file '{$this->file}': expected a JSON object.",
+                );
+            }
+        }
+
+        /** @var array<int|string, array<string,mixed>> $data */
+        return $data;
     }
 }

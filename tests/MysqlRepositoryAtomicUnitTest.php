@@ -20,28 +20,30 @@ use Milpa\Data\Tests\Fixtures\TestEntity;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Offline unit verification of {@see MysqlRepository}'s transactional `FOR UPDATE` locking,
+ * Offline unit verification of {@see MysqlRepository}'s transactional `FOR UPDATE` locking, plain
+ * `INSERT` on insert-if-absent, `UPDATE` on existing rows, physical key verification,
  * commit/rollback lifecycle, no-op zero-write skip, and fail-closed validation — complementing
  * the live MySQL 8.0 contract tests in {@see MysqlRepositoryTest}.
  */
 final class MysqlRepositoryAtomicUnitTest extends TestCase
 {
-    public function testTransitionLocksRowWithForUpdateAndCommitsOnlyWhenChanged(): void
+    public function testTransitionLocksRowWithForUpdateAndUsesPlainUpdateWhenPresent(): void
     {
         [$repo, $pdo] = $this->createFakeBackedRepository([
             '1' => json_encode(['id' => 1, 'name' => 'Draft', 'status' => 'draft'], \JSON_THROW_ON_ERROR),
         ]);
 
-        // No-op: SELECT ... FOR UPDATE runs, rolls back cleanly, zero INSERT/UPDATE.
+        // No-op: SELECT id, doc ... FOR UPDATE runs, rolls back cleanly, zero writes.
         self::assertNull($repo->transition(1, static fn (?TestEntity $e): ?TestEntity => null));
         self::assertSame(1, $pdo->begins);
         self::assertSame(0, $pdo->commits);
         self::assertSame(1, $pdo->rollbacks);
         self::assertFalse($pdo->inTransaction());
         self::assertCount(1, $pdo->executedSql);
+        self::assertStringContainsString('SELECT id, doc FROM', $pdo->executedSql[0]);
         self::assertStringContainsString('FOR UPDATE', $pdo->executedSql[0]);
 
-        // Mutating transition: SELECT ... FOR UPDATE + INSERT ... ON DUPLICATE KEY UPDATE + commit.
+        // Mutating existing row: SELECT id, doc ... FOR UPDATE + UPDATE ... WHERE id = :id + commit.
         $updated = $repo->transition(1, static fn (?TestEntity $e): ?TestEntity => $e === null
             ? null
             : new TestEntity($e->id, 'Live', 'published'));
@@ -53,8 +55,42 @@ final class MysqlRepositoryAtomicUnitTest extends TestCase
         self::assertSame(1, $pdo->rollbacks);
         self::assertFalse($pdo->inTransaction());
         self::assertStringContainsString('FOR UPDATE', $pdo->executedSql[1]);
-        self::assertStringContainsString('ON DUPLICATE KEY UPDATE', $pdo->executedSql[2]);
+        self::assertStringStartsWith('UPDATE ', $pdo->executedSql[2]);
+        self::assertStringNotContainsString('ON DUPLICATE KEY', $pdo->executedSql[2]);
         self::assertSame('Live', $repo->find(1)?->name);
+    }
+
+    public function testTransitionInsertIfAbsentUsesPlainInsertAndFailsClosedOnDuplicateConflict(): void
+    {
+        [$repo, $pdo] = $this->createFakeBackedRepository([]);
+
+        $created = $repo->transition('slot-1', static fn (?TestEntity $e): ?TestEntity => $e === null
+            ? new TestEntity('slot-1', 'Winner', 'claimed')
+            : null);
+
+        self::assertNotNull($created);
+        self::assertSame('Winner', $created->name);
+        self::assertSame(1, $pdo->commits);
+        self::assertStringStartsWith('INSERT INTO ', $pdo->executedSql[1]);
+        self::assertStringNotContainsString('ON DUPLICATE KEY', $pdo->executedSql[1]);
+
+        // Simulate concurrent READ COMMITTED insert arriving between SELECT null and plain INSERT.
+        $pdo->injectConcurrentRowOnNextInsert = ['slot-2' => json_encode(['id' => 'slot-2', 'name' => 'Peer', 'status' => 'claimed'], \JSON_THROW_ON_ERROR)];
+
+        $caught = null;
+        try {
+            $repo->transition('slot-2', static fn (?TestEntity $e): ?TestEntity => $e === null
+                ? new TestEntity('slot-2', 'Loser', 'claimed')
+                : null);
+        } catch (\Throwable $error) {
+            $caught = $error;
+        }
+
+        self::assertInstanceOf(\PDOException::class, $caught);
+        self::assertStringContainsString('Duplicate entry', $caught->getMessage());
+        self::assertSame(1, $pdo->rollbacks);
+        self::assertFalse($pdo->inTransaction());
+        self::assertSame('Peer', $repo->find('slot-2')?->name);
     }
 
     public function testTransitionRollsBackAndWritesNothingOnExceptionOrInvalidEntity(): void
@@ -94,7 +130,7 @@ final class MysqlRepositoryAtomicUnitTest extends TestCase
         self::assertSame('Original', $repo->find(1)?->name);
     }
 
-    public function testTransitionAllUsesOrderedForUpdateUpdatesChangedRowsOnlyAndRollsBackOnError(): void
+    public function testTransitionAllUsesOrderedForUpdateRejectsCorruptKeysAndRollsBackOnError(): void
     {
         [$repo, $pdo] = $this->createFakeBackedRepository([
             'z' => json_encode(['id' => 'z', 'name' => 'First', 'status' => 'draft'], \JSON_THROW_ON_ERROR),
@@ -107,11 +143,12 @@ final class MysqlRepositoryAtomicUnitTest extends TestCase
         self::assertSame(0, $pdo->commits);
         self::assertSame(1, $pdo->rollbacks);
         self::assertSame(0, $pdo->writeCount);
+        self::assertStringContainsString('SELECT id, doc FROM', $pdo->executedSql[0]);
         self::assertStringContainsString('ORDER BY seq FOR UPDATE', $pdo->executedSql[0]);
 
         // Mid-batch failure after row 1 -> rollback with 0 UPDATE statements.
         try {
-            $repo->transitionAll(static function (TestEntity $e): ?TestEntity {
+            $repo->transitionAll(static function (TestEntity $e): TestEntity {
                 if ($e->id === 3) {
                     throw new \RuntimeException('boom');
                 }
@@ -135,10 +172,23 @@ final class MysqlRepositoryAtomicUnitTest extends TestCase
         self::assertSame(1, $pdo->commits);
         self::assertSame(2, $pdo->writeCount);
         self::assertSame(['First!', 'Second', 'Third!'], array_map(static fn (TestEntity $e): string => $e->name, $repo->all()));
+
+        // Physical column id disagreeing with document id must fail closed before invoking callback.
+        [$corruptRepo, $corruptPdo] = $this->createFakeBackedRepository([
+            '1' => json_encode(['id' => 2, 'name' => 'Tampered', 'status' => 'draft'], \JSON_THROW_ON_ERROR),
+        ]);
+        try {
+            $corruptRepo->transitionAll(static fn (TestEntity $e): TestEntity => $e);
+            self::fail('Expected RuntimeException on physical key mismatch.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('Corrupt storage entry', $error->getMessage());
+        }
+        self::assertSame(1, $corruptPdo->rollbacks);
+        self::assertSame(0, $corruptPdo->writeCount);
     }
 
     /**
-     * @param array<string, string> $initialDocs
+     * @param array<int|string, string> $initialDocs
      *
      * @return array{MysqlRepository<TestEntity>, RecordingMysqlPdo}
      */
@@ -173,18 +223,23 @@ final class RecordingMysqlPdo extends \PDO
     /** @var list<string> */
     public array $executedSql = [];
 
+    /** @var array<string, string>|null */
+    public ?array $injectConcurrentRowOnNextInsert = null;
+
     private bool $activeTransaction = false;
 
     /** @var array<string, string> */
-    public array $rows;
+    public array $rows = [];
 
     /** @var array<string, string> */
     private array $snapshot = [];
 
-    /** @param array<string, string> $initialDocs */
+    /** @param array<int|string, string> $initialDocs */
     public function __construct(array $initialDocs)
     {
-        $this->rows = $initialDocs;
+        foreach ($initialDocs as $key => $doc) {
+            $this->rows[(string) $key] = $doc;
+        }
     }
 
     public function beginTransaction(): bool
@@ -225,7 +280,7 @@ final class RecordingMysqlPdo extends \PDO
     }
 
     /** @param array<int, mixed> $options */
-    public function prepare(string $query, array $options = []): \PDOStatement|false
+    public function prepare(string $query, array $options = []): \PDOStatement
     {
         return new RecordingMysqlStatement($this, $query);
     }
@@ -239,6 +294,9 @@ final class RecordingMysqlStatement extends \PDOStatement
     /** @var list<string> */
     private array $columnResults = [];
 
+    /** @var list<array{id: string, doc: string}> */
+    private array $assocResults = [];
+
     public function __construct(
         private RecordingMysqlPdo $pdo,
         private string $sql,
@@ -251,6 +309,24 @@ final class RecordingMysqlStatement extends \PDOStatement
         $params ??= [];
         $this->pdo->executedSql[] = $this->sql;
         $this->columnResults = [];
+        $this->assocResults = [];
+
+        if (str_starts_with($this->sql, 'SELECT id, doc FROM') && str_contains($this->sql, 'WHERE id = :id')) {
+            $id = (string) ($params['id'] ?? '');
+            if (isset($this->pdo->rows[$id])) {
+                $this->assocResults = [['id' => $id, 'doc' => $this->pdo->rows[$id]]];
+            }
+
+            return true;
+        }
+
+        if (str_starts_with($this->sql, 'SELECT id, doc FROM') && str_contains($this->sql, 'ORDER BY seq')) {
+            foreach ($this->pdo->rows as $id => $doc) {
+                $this->assocResults[] = ['id' => (string) $id, 'doc' => $doc];
+            }
+
+            return true;
+        }
 
         if (str_starts_with($this->sql, 'SELECT doc FROM') && str_contains($this->sql, 'WHERE id = :id')) {
             $id = (string) ($params['id'] ?? '');
@@ -267,8 +343,22 @@ final class RecordingMysqlStatement extends \PDOStatement
             return true;
         }
 
-        if (str_starts_with($this->sql, 'INSERT INTO') && str_contains($this->sql, 'ON DUPLICATE KEY UPDATE')) {
-            $this->pdo->rows[(string) $params['id']] = (string) $params['doc'];
+        if (str_starts_with($this->sql, 'INSERT INTO') && !str_contains($this->sql, 'ON DUPLICATE KEY UPDATE')) {
+            if ($this->pdo->injectConcurrentRowOnNextInsert !== null) {
+                foreach ($this->pdo->injectConcurrentRowOnNextInsert as $peerId => $peerDoc) {
+                    $this->pdo->rows[$peerId] = $peerDoc;
+                }
+                $this->pdo->injectConcurrentRowOnNextInsert = null;
+                // Keep peer's committed row visible after our own transaction rolls back.
+                $snapshotProp = new \ReflectionProperty(RecordingMysqlPdo::class, 'snapshot');
+                $snapshotProp->setValue($this->pdo, $this->pdo->rows);
+            }
+
+            $id = (string) $params['id'];
+            if (isset($this->pdo->rows[$id])) {
+                throw new \PDOException("SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry '{$id}' for key 'id'");
+            }
+            $this->pdo->rows[$id] = (string) $params['doc'];
             ++$this->pdo->writeCount;
 
             return true;
@@ -292,13 +382,18 @@ final class RecordingMysqlStatement extends \PDOStatement
         return $this->columnResults[0] ?? false;
     }
 
+    public function fetch(int $mode = \PDO::FETCH_DEFAULT, int $cursorOrientation = \PDO::FETCH_ORI_NEXT, int $cursorOffset = 0): mixed
+    {
+        return $this->assocResults[0] ?? false;
+    }
+
     /**
      * @param mixed ...$args
      *
-     * @return list<string>
+     * @return list<mixed>
      */
     public function fetchAll(int $mode = \PDO::FETCH_DEFAULT, mixed ...$args): array
     {
-        return $this->columnResults;
+        return $mode === \PDO::FETCH_ASSOC ? $this->assocResults : $this->columnResults;
     }
 }

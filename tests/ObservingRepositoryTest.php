@@ -455,11 +455,13 @@ final class ObservingRepositoryTest extends TestCase
     {
         $events = [];
         $bareInner = new class () implements RepositoryInterface {
+            /** @return TestEntity|null */
             public function find(int|string $id): ?EntityInterface
             {
                 return null;
             }
 
+            /** @param TestEntity $entity */
             public function save(EntityInterface $entity): int|string
             {
                 return 1;
@@ -469,23 +471,31 @@ final class ObservingRepositoryTest extends TestCase
             {
             }
 
+            /** @return list<TestEntity> */
             public function all(): array
             {
                 return [];
             }
 
-            public function nextId(): int|string
+            public function nextId(): int
             {
                 return 1;
             }
 
+            /**
+             * @param array<string, mixed> $criteria
+             *
+             * @return list<TestEntity>
+             */
             public function query(array $criteria): array
             {
                 return [];
             }
         };
 
-        $repo = new ObservingRepository($bareInner, TestEntity::class, $this->recordingObserver($events));
+        /** @var RepositoryInterface<TestEntity> $typedInner */
+        $typedInner = $bareInner;
+        $repo = new ObservingRepository($typedInner, TestEntity::class, $this->recordingObserver($events));
 
         try {
             $repo->transition(1, static fn (?TestEntity $e): ?TestEntity => null);
@@ -502,6 +512,45 @@ final class ObservingRepositoryTest extends TestCase
         }
 
         self::assertSame([], $events);
+    }
+
+    public function testObserverExceptionLeavesCommittedTransitionIntactAndStopsFurtherNotifications(): void
+    {
+        $inner = new InMemoryRepository(TestEntity::class);
+        $inner->save(new TestEntity(1, 'One', 'draft'));
+        $inner->save(new TestEntity(2, 'Two', 'draft'));
+
+        $secondObserverCalls = 0;
+        $failingObserver = new class () implements WriteObserverInterface {
+            public function onWrite(WriteEvent $event): void
+            {
+                throw new \RuntimeException('cache invalidator offline');
+            }
+        };
+        $secondObserver = new class ($secondObserverCalls) implements WriteObserverInterface {
+            public function __construct(private int &$calls)
+            {
+            }
+
+            public function onWrite(WriteEvent $event): void
+            {
+                ++$this->calls;
+            }
+        };
+
+        $repo = new ObservingRepository($inner, TestEntity::class, $failingObserver, $secondObserver);
+
+        try {
+            $repo->transitionAll(static fn (TestEntity $e): TestEntity => new TestEntity($e->id, $e->name, 'published'));
+            self::fail('Expected observer exception to propagate.');
+        } catch (\RuntimeException $error) {
+            self::assertSame('cache invalidator offline', $error->getMessage());
+        }
+
+        // Commit already landed before observers ran; remaining observers/events did not fire.
+        self::assertSame('published', $inner->find(1)?->status);
+        self::assertSame('published', $inner->find(2)?->status);
+        self::assertSame(0, $secondObserverCalls);
     }
 
     /**

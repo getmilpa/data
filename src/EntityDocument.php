@@ -195,13 +195,41 @@ final class EntityDocument
     /**
      * Computes the next integer id from PHP-array keyed rows (one past the highest int key, or 1).
      *
-     * @param array<int|string, array<string, mixed>> $rows
+     * @param array<int|string, mixed> $rows
      */
     public static function nextIntId(array $rows): int
     {
         $intIds = array_filter(array_keys($rows), static fn (int|string $id): bool => is_int($id));
 
         return $intIds === [] ? 1 : max($intIds) + 1;
+    }
+
+    /**
+     * Refuses re-entrant calls against a repository while an atomic transition is active on it.
+     */
+    public static function assertNotInTransition(bool $inTransition): void
+    {
+        if ($inTransition) {
+            throw new \LogicException(
+                'Cannot re-enter a repository while an atomic transition is in progress on the same instance.',
+            );
+        }
+    }
+
+    /**
+     * Decodes a JSON row snapshot previously produced by {@see self::encodeJson()}.
+     *
+     * @return array<string, mixed>
+     */
+    public static function decodeSnapshot(string $json): array
+    {
+        $decoded = json_decode($json, true, 512, \JSON_THROW_ON_ERROR);
+        if (!\is_array($decoded)) {
+            throw new \RuntimeException('Expected encoded entity snapshot to decode to an array.');
+        }
+
+        /** @var array<string, mixed> $decoded */
+        return $decoded;
     }
 
     /**
@@ -218,7 +246,22 @@ final class EntityDocument
     }
 
     /**
-     * Validates that a non-null transition result matches `$entityClass` and `$expectedId` strictly.
+     * Verifies that a stored entity's pre-captured id matches its physical storage key.
+     */
+    public static function assertKeyMatchesStoredId(int|string $storageKey, int|string $storedId): void
+    {
+        if ((string) $storedId !== (string) $storageKey) {
+            throw new \RuntimeException(sprintf(
+                'Corrupt storage entry: key %s does not match stored entity id %s.',
+                var_export($storageKey, true),
+                var_export($storedId, true),
+            ));
+        }
+    }
+
+    /**
+     * Validates that a non-null transition result matches `$entityClass`, `$expectedId`, and
+     * `$storedId` (captured before invoking the callback) strictly.
      *
      * @template T of EntityInterface
      *
@@ -230,7 +273,7 @@ final class EntityDocument
         mixed $candidate,
         string $entityClass,
         int|string $expectedId,
-        ?EntityInterface $current = null,
+        int|string|null $storedId = null,
     ): EntityInterface {
         if (!$candidate instanceof $entityClass) {
             throw new \InvalidArgumentException(sprintf(
@@ -256,15 +299,39 @@ final class EntityDocument
             ));
         }
 
-        if ($current !== null && $current->id() !== null && $current->id() !== $nextId) {
+        if ($storedId !== null && $storedId !== $nextId) {
             throw new \InvalidArgumentException(sprintf(
                 'Transition for stored id %s cannot change identity to %s.',
-                var_export($current->id(), true),
+                var_export($storedId, true),
                 var_export($nextId, true),
             ));
         }
 
         return $candidate;
+    }
+
+    /**
+     * Validates a transition candidate, serializes it to JSON, and returns a detached row array,
+     * JSON payload, and freshly hydrated snapshot entity so later mutations to the caller's object
+     * cannot alias persisted or returned state.
+     *
+     * @template T of EntityInterface
+     *
+     * @param class-string<T> $entityClass
+     *
+     * @return array{array<string, mixed>, string, T}
+     */
+    public static function snapshotTransition(
+        mixed $candidate,
+        string $entityClass,
+        int|string $expectedId,
+        int|string|null $storedId = null,
+    ): array {
+        $validated = self::validateTransition($candidate, $entityClass, $expectedId, $storedId);
+        $json = self::encodeJson(self::prepareRow($validated, $expectedId));
+        $row = self::decodeSnapshot($json);
+
+        return [$row, $json, self::hydrate($entityClass, $row)];
     }
 
     /**
@@ -285,23 +352,59 @@ final class EntityDocument
 
         foreach ($rows as $key => $row) {
             $current = self::hydrate($entityClass, $row);
-            $next = $transition($current);
+            $storedId = self::requireStoredId($current);
+            self::assertKeyMatchesStoredId($key, $storedId);
 
+            $next = $transition($current);
             if ($next === null) {
                 continue;
             }
 
-            $expectedId = self::requireStoredId($current);
-            $validated = self::validateTransition($next, $entityClass, $expectedId, $current);
-            $updates[$key] = self::prepareRow($validated, $expectedId);
-            $transitioned[] = $validated;
+            [$snapshotRow, , $persisted] = self::snapshotTransition($next, $entityClass, $storedId, $storedId);
+            $updates[$key] = $snapshotRow;
+            $transitioned[] = $persisted;
         }
 
         return [$updates, $transitioned];
     }
 
     /**
-     * Evaluates one SQL single-row transition, returning `[encodedJson, validatedEntity]` or `null`
+     * Applies `$transition` across a JSON-encoded row map, returning detached JSON updates and
+     * hydrated snapshots without mutating the input map on failure.
+     *
+     * @template T of EntityInterface
+     *
+     * @param array<int|string, string> $rows
+     * @param class-string<T>           $entityClass
+     * @param callable(T): (T|null)     $transition
+     *
+     * @return array{array<int|string, string>, list<T>}
+     */
+    public static function transitionJsonMap(array $rows, string $entityClass, callable $transition): array
+    {
+        $updates = [];
+        $transitioned = [];
+
+        foreach ($rows as $key => $json) {
+            $current = self::hydrate($entityClass, self::decodeSnapshot($json));
+            $storedId = self::requireStoredId($current);
+            self::assertKeyMatchesStoredId($key, $storedId);
+
+            $next = $transition($current);
+            if ($next === null) {
+                continue;
+            }
+
+            [, $encoded, $persisted] = self::snapshotTransition($next, $entityClass, $storedId, $storedId);
+            $updates[$key] = $encoded;
+            $transitioned[] = $persisted;
+        }
+
+        return [$updates, $transitioned];
+    }
+
+    /**
+     * Evaluates one SQL single-row transition, returning `[encodedJson, snapshotEntity]` or `null`
      * when no transition occurred.
      *
      * @template T of EntityInterface
@@ -313,30 +416,41 @@ final class EntityDocument
      * @return array{string, T}|null
      */
     public static function transitionSqlRow(
+        ?string $physicalId,
         ?string $doc,
         string $entityClass,
         int|string $id,
         callable $decode,
         callable $transition,
     ): ?array {
-        $current = $doc !== null ? self::hydrate($entityClass, $decode($doc)) : null;
+        $current = null;
+        $storedId = null;
+
+        if ($doc !== null) {
+            $current = self::hydrate($entityClass, $decode($doc));
+            $storedId = self::requireStoredId($current);
+            if ($physicalId !== null) {
+                self::assertKeyMatchesStoredId($physicalId, $storedId);
+            }
+        }
+
         $next = $transition($current);
         if ($next === null) {
             return null;
         }
 
-        $validated = self::validateTransition($next, $entityClass, $id, $current);
+        [, $encoded, $persisted] = self::snapshotTransition($next, $entityClass, $id, $storedId);
 
-        return [self::encodeJson(self::prepareRow($validated, $id)), $validated];
+        return [$encoded, $persisted];
     }
 
     /**
-     * Applies `$transition` to every encoded SQL document, validating and encoding every changed
-     * row before any SQL UPDATE executes so failures abort atomically.
+     * Applies `$transition` to every locked SQL `(id, doc)` row, validating physical key
+     * consistency and encoding every changed row before any SQL UPDATE executes.
      *
      * @template T of EntityInterface
      *
-     * @param list<string>                           $docs
+     * @param list<array{id: string, doc: string}>   $rows
      * @param class-string<T>                        $entityClass
      * @param callable(string): array<string, mixed> $decode
      * @param callable(T): (T|null)                  $transition
@@ -344,7 +458,7 @@ final class EntityDocument
      * @return array{list<array{id: string, doc: string}>, list<T>}
      */
     public static function transitionSqlBatch(
-        array $docs,
+        array $rows,
         string $entityClass,
         callable $decode,
         callable $transition,
@@ -352,21 +466,23 @@ final class EntityDocument
         $updates = [];
         $transitioned = [];
 
-        foreach ($docs as $doc) {
-            $current = self::hydrate($entityClass, $decode($doc));
-            $next = $transition($current);
+        foreach ($rows as $row) {
+            $physicalId = $row['id'];
+            $current = self::hydrate($entityClass, $decode($row['doc']));
+            $storedId = self::requireStoredId($current);
+            self::assertKeyMatchesStoredId($physicalId, $storedId);
 
+            $next = $transition($current);
             if ($next === null) {
                 continue;
             }
 
-            $expectedId = self::requireStoredId($current);
-            $validated = self::validateTransition($next, $entityClass, $expectedId, $current);
+            [, $encoded, $persisted] = self::snapshotTransition($next, $entityClass, $storedId, $storedId);
             $updates[] = [
-                'id' => (string) $expectedId,
-                'doc' => self::encodeJson(self::prepareRow($validated, $expectedId)),
+                'id' => $physicalId,
+                'doc' => $encoded,
             ];
-            $transitioned[] = $validated;
+            $transitioned[] = $persisted;
         }
 
         return [$updates, $transitioned];

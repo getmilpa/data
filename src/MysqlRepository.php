@@ -53,6 +53,8 @@ final class MysqlRepository implements AtomicRepository, PagesResults
 {
     private ?\PDO $pdo = null;
 
+    private bool $inTransition = false;
+
     /** The table rows of `$entityClass` live in — see {@see SqlDocumentTable::nameFor()} for the derivation. */
     private readonly string $table;
 
@@ -101,6 +103,7 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      */
     public function find(int|string $id): ?EntityInterface
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $doc = $this->run(
             "SELECT doc FROM `{$this->table}` WHERE id = :id",
             ['id' => (string) $id],
@@ -127,6 +130,8 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return $this->inTransaction(function () use ($entity): array {
             $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIdsLocked());
             // Encode BEFORE writing: if encoding throws, the transaction rolls back with the
@@ -142,6 +147,7 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      */
     public function delete(int|string $id): void
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $this->run("DELETE FROM `{$this->table}` WHERE id = :id", ['id' => (string) $id]);
     }
 
@@ -150,33 +156,58 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      * persists only if it returns a replacement entity. Returning `null` rolls back without
      * writing.
      *
+     * Uses plain `INSERT` when the row was absent (so concurrent insert-if-absent races under
+     * `READ COMMITTED` fail closed on the unique key instead of silently overwriting) and
+     * `UPDATE … WHERE id = :id` when the row was present.
+     *
      * @param callable(T|null): (T|null) $transition
      *
      * @return T|null
      */
     public function transition(int|string $id, callable $transition): ?EntityInterface
     {
-        return $this->inTransaction(function () use ($id, $transition): array {
-            $doc = $this->run(
-                "SELECT doc FROM `{$this->table}` WHERE id = :id FOR UPDATE",
-                ['id' => (string) $id],
-            )->fetchColumn();
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
 
-            $result = EntityDocument::transitionSqlRow(
-                \is_string($doc) ? $doc : null,
-                $this->entityClass,
-                $id,
-                $this->decode(...),
-                $transition,
-            );
-            if ($result === null) {
-                return [false, null];
-            }
+        try {
+            return $this->inTransaction(function () use ($id, $transition): array {
+                $row = $this->run(
+                    "SELECT id, doc FROM `{$this->table}` WHERE id = :id FOR UPDATE",
+                    ['id' => (string) $id],
+                )->fetch(\PDO::FETCH_ASSOC);
 
-            $this->upsert($id, $result[0]);
+                $physicalId = \is_array($row) ? (string) $row['id'] : null;
+                $doc = \is_array($row) ? (string) $row['doc'] : null;
 
-            return [true, $result[1]];
-        });
+                $result = EntityDocument::transitionSqlRow(
+                    $physicalId,
+                    $doc,
+                    $this->entityClass,
+                    $id,
+                    $this->decode(...),
+                    $transition,
+                );
+                if ($result === null) {
+                    return [false, null];
+                }
+
+                if ($physicalId === null) {
+                    $this->run(
+                        "INSERT INTO `{$this->table}` (id, doc) VALUES (:id, :doc)",
+                        ['id' => (string) $id, 'doc' => $result[0]],
+                    );
+                } else {
+                    $this->run(
+                        "UPDATE `{$this->table}` SET doc = :doc WHERE id = :id",
+                        ['id' => $physicalId, 'doc' => $result[0]],
+                    );
+                }
+
+                return [true, $result[1]];
+            });
+        } finally {
+            $this->inTransition = false;
+        }
     }
 
     /**
@@ -190,26 +221,31 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      */
     public function transitionAll(callable $transition): array
     {
-        return $this->inTransaction(function () use ($transition): array {
-            /** @var list<string> $docs */
-            $docs = $this->run("SELECT doc FROM `{$this->table}` ORDER BY seq FOR UPDATE")->fetchAll(\PDO::FETCH_COLUMN);
-            [$updates, $transitioned] = EntityDocument::transitionSqlBatch(
-                $docs,
-                $this->entityClass,
-                $this->decode(...),
-                $transition,
-            );
-            if ($updates === []) {
-                return [false, []];
-            }
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
 
-            $statement = $this->prepare("UPDATE `{$this->table}` SET doc = :doc WHERE id = :id");
-            foreach ($updates as $update) {
-                $statement->execute($update);
-            }
+        try {
+            return $this->inTransaction(function () use ($transition): array {
+                [$updates, $transitioned] = EntityDocument::transitionSqlBatch(
+                    $this->lockedIdDocs(),
+                    $this->entityClass,
+                    $this->decode(...),
+                    $transition,
+                );
+                if ($updates === []) {
+                    return [false, []];
+                }
 
-            return [true, $transitioned];
-        });
+                $statement = $this->prepare("UPDATE `{$this->table}` SET doc = :doc WHERE id = :id");
+                foreach ($updates as $update) {
+                    $statement->execute($update);
+                }
+
+                return [true, $transitioned];
+            });
+        } finally {
+            $this->inTransition = false;
+        }
     }
 
     private function upsert(int|string $id, string $doc): void
@@ -230,6 +266,8 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      */
     public function all(): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return array_map($this->hydrateDoc(...), $this->docs());
     }
 
@@ -242,6 +280,8 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      */
     public function nextId(): int
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return SqlDocumentTable::nextIdFrom($this->storedIds());
     }
 
@@ -258,6 +298,8 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      */
     public function query(array $criteria): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return EntityDocument::queryEntities($this->entityClass, array_map($this->decode(...), $this->docs()), $criteria);
     }
 
@@ -277,6 +319,7 @@ final class MysqlRepository implements AtomicRepository, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         EntityDocument::assertPageBounds($limit, $offset);
 
         if ($criteria === []) {
@@ -365,6 +408,22 @@ final class MysqlRepository implements AtomicRepository, PagesResults
     {
         /** @var list<string> */
         return $this->run("SELECT doc FROM `{$this->table}` ORDER BY seq")->fetchAll(\PDO::FETCH_COLUMN);
+    }
+
+    /**
+     * Every stored `(id, doc)` pair in insertion order, locked with `FOR UPDATE` for atomic batch
+     * transitions.
+     *
+     * @return list<array{id: string, doc: string}>
+     */
+    private function lockedIdDocs(): array
+    {
+        $rows = $this->run("SELECT id, doc FROM `{$this->table}` ORDER BY seq FOR UPDATE")->fetchAll(\PDO::FETCH_ASSOC);
+
+        return array_values(array_map(
+            static fn (array $row): array => ['id' => (string) $row['id'], 'doc' => (string) $row['doc']],
+            $rows,
+        ));
     }
 
     /**

@@ -494,6 +494,49 @@ abstract class RepositoryContractTestCase extends TestCase
         $this->assertSame('published', $repo->find(3)?->status);
     }
 
+    public function testReEntrantReadOrWriteInsideTransitionFailsClosedWithoutDeadlocking(): void
+    {
+        $repo = $this->atomicRepository();
+        $repo->save(new TestEntity(1, 'One', 'draft'));
+        $repo->save(new TestEntity(2, 'Two', 'draft'));
+
+        $reEntrantOps = [
+            'find' => static fn () => $repo->find(2),
+            'all' => static fn () => $repo->all(),
+            'save' => static fn () => $repo->save(new TestEntity(3, 'Three', 'draft')),
+            'transition' => static fn () => $repo->transition(2, static fn (?TestEntity $e): ?TestEntity => null),
+        ];
+
+        foreach ($reEntrantOps as $label => $op) {
+            try {
+                $repo->transition(1, static function (?TestEntity $current) use ($op): ?TestEntity {
+                    $op();
+
+                    return $current;
+                });
+                $this->fail("Expected LogicException for re-entrant {$label} inside transition().");
+            } catch (\LogicException $error) {
+                $this->assertStringContainsString('re-enter', $error->getMessage());
+            }
+        }
+
+        try {
+            $repo->transitionAll(static function (TestEntity $current) use ($repo): ?TestEntity {
+                $repo->find(2);
+
+                return $current;
+            });
+            $this->fail('Expected LogicException for re-entrant find() inside transitionAll().');
+        } catch (\LogicException $error) {
+            $this->assertStringContainsString('re-enter', $error->getMessage());
+        }
+
+        // Lock and guard must be released cleanly so subsequent calls succeed.
+        $this->assertSame('One', $repo->find(1)?->name);
+        $this->assertSame('Two', $repo->find(2)?->name);
+        $this->assertCount(2, $repo->all());
+    }
+
     /** @return AtomicRepository<TestEntity> */
     private function atomicRepository(): AtomicRepository
     {

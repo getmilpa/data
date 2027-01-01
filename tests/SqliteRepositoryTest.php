@@ -353,6 +353,97 @@ final class SqliteRepositoryTest extends RepositoryContractTestCase
         self::assertSame(['draft', 'draft'], array_map(static fn (TestEntity $e): string => $e->status, $all));
     }
 
+    public function testFailedSaveAndTransitionsAlwaysReleaseTransactionForSameAndSecondConnections(): void
+    {
+        $repo = new SqliteRepository($this->path, TestEntity::class);
+        $repo->save(new TestEntity(1, 'Initial', 'draft'));
+
+        // Failure inside save() must roll back cleanly (regression for PHP 8.3 PDO::inTransaction()).
+        try {
+            $repo->save(new TestEntity(null, "\xB1\x31", 'draft'));
+            self::fail('Expected JsonException from save().');
+        } catch (\JsonException) {
+            // expected
+        }
+
+        // Same instance AND a separate SQLite connection must both write cleanly right afterward.
+        $second = new SqliteRepository($this->path, TestEntity::class);
+        self::assertSame(2, $repo->save(new TestEntity(null, 'AfterSaveError', 'draft')));
+        self::assertSame(3, $second->save(new TestEntity(null, 'SecondConn', 'draft')));
+
+        // Failure inside transition() must release the RESERVED lock immediately.
+        try {
+            $repo->transition(1, static function (?TestEntity $e): ?TestEntity {
+                throw new \RuntimeException('abort-tx');
+            });
+            self::fail('Expected RuntimeException from transition().');
+        } catch (\RuntimeException) {
+            // expected
+        }
+
+        self::assertSame('Published', $second->transition(1, static fn (?TestEntity $e): ?TestEntity => $e === null
+            ? null
+            : new TestEntity($e->id, 'Published', 'published'))?->name);
+        self::assertSame('Published', $repo->find(1)?->name);
+
+        // Failure mid-batch in transitionAll() must also release the lock for both connections.
+        try {
+            $repo->transitionAll(static function (TestEntity $e): TestEntity {
+                if ($e->id === 2) {
+                    throw new \RuntimeException('abort-batch');
+                }
+
+                return new TestEntity($e->id, $e->name, 'archived');
+            });
+            self::fail('Expected RuntimeException from transitionAll().');
+        } catch (\RuntimeException) {
+            // expected
+        }
+
+        self::assertSame(4, $second->save(new TestEntity(null, 'AfterBatchError', 'draft')));
+        self::assertSame('published', $repo->find(1)?->status);
+    }
+
+    public function testTransitionAndTransitionAllRejectCorruptPhysicalKeyMismatch(): void
+    {
+        $repo = new SqliteRepository($this->path, TestEntity::class);
+        $repo->save(new TestEntity(1, 'One', 'draft'));
+        $repo->save(new TestEntity(2, 'Two', 'draft'));
+
+        $pdo = new \PDO('sqlite:' . $this->path);
+        $table = $this->tableNames()[0];
+        $pdo->prepare("UPDATE \"{$table}\" SET doc = :doc WHERE id = :id")->execute([
+            ':doc' => json_encode(['id' => 2, 'name' => 'Tampered', 'status' => 'draft'], \JSON_THROW_ON_ERROR),
+            ':id' => '1',
+        ]);
+
+        $called = false;
+        try {
+            $repo->transition(1, static function (?TestEntity $e) use (&$called): ?TestEntity {
+                $called = true;
+
+                return $e;
+            });
+            self::fail('Expected RuntimeException on physical key mismatch in transition().');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('Corrupt storage entry', $error->getMessage());
+        }
+        self::assertFalse($called);
+
+        try {
+            $repo->transitionAll(static function (TestEntity $e) use (&$called): TestEntity {
+                $called = true;
+
+                return new TestEntity($e->id, 'Overwritten', 'published');
+            });
+            self::fail('Expected RuntimeException on physical key mismatch in transitionAll().');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('Corrupt storage entry', $error->getMessage());
+        }
+        self::assertFalse($called);
+        self::assertSame('Two', $repo->find(2)?->name);
+    }
+
     public function testEightConcurrentProcessesRacingTransitionProduceExactlyOneWinnerAcrossThreeRaces(): void
     {
         $workDir = sys_get_temp_dir() . '/milpa-data-sqlite-race-' . bin2hex(random_bytes(6));

@@ -49,6 +49,8 @@ final class SqliteRepository implements AtomicRepository, PagesResults
 {
     private ?\PDO $pdo = null;
 
+    private bool $inTransition = false;
+
     /** The table rows of `$entityClass` live in — see {@see SqlDocumentTable::nameFor()} for the derivation. */
     private readonly string $table;
 
@@ -96,6 +98,7 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function find(int|string $id): ?EntityInterface
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $doc = $this->run(
             "SELECT doc FROM \"{$this->table}\" WHERE id = :id",
             ['id' => (string) $id],
@@ -116,6 +119,8 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return $this->inImmediateTransaction(function () use ($entity): array {
             $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIds());
             // Encode BEFORE writing: if encoding throws, the transaction rolls back with the
@@ -131,6 +136,7 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function delete(int|string $id): void
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $this->run("DELETE FROM \"{$this->table}\" WHERE id = :id", ['id' => (string) $id]);
     }
 
@@ -145,27 +151,48 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function transition(int|string $id, callable $transition): ?EntityInterface
     {
-        return $this->inImmediateTransaction(function () use ($id, $transition): array {
-            $doc = $this->run(
-                "SELECT doc FROM \"{$this->table}\" WHERE id = :id",
-                ['id' => (string) $id],
-            )->fetchColumn();
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
 
-            $result = EntityDocument::transitionSqlRow(
-                \is_string($doc) ? $doc : null,
-                $this->entityClass,
-                $id,
-                $this->decode(...),
-                $transition,
-            );
-            if ($result === null) {
-                return [false, null];
-            }
+        try {
+            return $this->inImmediateTransaction(function () use ($id, $transition): array {
+                $row = $this->run(
+                    "SELECT id, doc FROM \"{$this->table}\" WHERE id = :id",
+                    ['id' => (string) $id],
+                )->fetch(\PDO::FETCH_ASSOC);
 
-            $this->upsert($id, $result[0]);
+                $physicalId = \is_array($row) ? (string) $row['id'] : null;
+                $doc = \is_array($row) ? (string) $row['doc'] : null;
 
-            return [true, $result[1]];
-        });
+                $result = EntityDocument::transitionSqlRow(
+                    $physicalId,
+                    $doc,
+                    $this->entityClass,
+                    $id,
+                    $this->decode(...),
+                    $transition,
+                );
+                if ($result === null) {
+                    return [false, null];
+                }
+
+                if ($physicalId === null) {
+                    $this->run(
+                        "INSERT INTO \"{$this->table}\" (id, doc) VALUES (:id, :doc)",
+                        ['id' => (string) $id, 'doc' => $result[0]],
+                    );
+                } else {
+                    $this->run(
+                        "UPDATE \"{$this->table}\" SET doc = :doc WHERE id = :id",
+                        ['id' => $physicalId, 'doc' => $result[0]],
+                    );
+                }
+
+                return [true, $result[1]];
+            });
+        } finally {
+            $this->inTransition = false;
+        }
     }
 
     /**
@@ -179,24 +206,31 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function transitionAll(callable $transition): array
     {
-        return $this->inImmediateTransaction(function () use ($transition): array {
-            [$updates, $transitioned] = EntityDocument::transitionSqlBatch(
-                $this->docs(),
-                $this->entityClass,
-                $this->decode(...),
-                $transition,
-            );
-            if ($updates === []) {
-                return [false, []];
-            }
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
 
-            $statement = $this->prepare("UPDATE \"{$this->table}\" SET doc = :doc WHERE id = :id");
-            foreach ($updates as $update) {
-                $statement->execute($update);
-            }
+        try {
+            return $this->inImmediateTransaction(function () use ($transition): array {
+                [$updates, $transitioned] = EntityDocument::transitionSqlBatch(
+                    $this->lockedIdDocs(),
+                    $this->entityClass,
+                    $this->decode(...),
+                    $transition,
+                );
+                if ($updates === []) {
+                    return [false, []];
+                }
 
-            return [true, $transitioned];
-        });
+                $statement = $this->prepare("UPDATE \"{$this->table}\" SET doc = :doc WHERE id = :id");
+                foreach ($updates as $update) {
+                    $statement->execute($update);
+                }
+
+                return [true, $transitioned];
+            });
+        } finally {
+            $this->inTransition = false;
+        }
     }
 
     private function upsert(int|string $id, string $doc): void
@@ -217,6 +251,8 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function all(): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return array_map($this->hydrateDoc(...), $this->docs());
     }
 
@@ -229,6 +265,8 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function nextId(): int
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return SqlDocumentTable::nextIdFrom($this->storedIds());
     }
 
@@ -245,6 +283,8 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function query(array $criteria): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return EntityDocument::queryEntities($this->entityClass, array_map($this->decode(...), $this->docs()), $criteria);
     }
 
@@ -264,6 +304,7 @@ final class SqliteRepository implements AtomicRepository, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         EntityDocument::assertPageBounds($limit, $offset);
 
         if ($criteria === []) {
@@ -276,6 +317,9 @@ final class SqliteRepository implements AtomicRepository, PagesResults
     /**
      * Runs `$operation` inside an immediate SQLite transaction, committing only when it returns
      * `[true, $result]` and rolling back cleanly on no-op or failure.
+     *
+     * Uses an explicit `$started` flag instead of `PDO::inTransaction()` because PHP 8.3's
+     * `pdo_sqlite` leaves `inTransaction()` false after raw `exec('BEGIN IMMEDIATE')`.
      *
      * @template R
      *
@@ -294,8 +338,10 @@ final class SqliteRepository implements AtomicRepository, PagesResults
 
             return $result;
         } catch (\Throwable $e) {
-            if ($pdo->inTransaction()) {
+            try {
                 $pdo->exec('ROLLBACK');
+            } catch (\Throwable) {
+                // SQLite may have already rolled back on an I/O or constraint error; preserve $e.
             }
 
             throw $e;
@@ -351,6 +397,21 @@ final class SqliteRepository implements AtomicRepository, PagesResults
     {
         /** @var list<string> */
         return $this->run("SELECT doc FROM \"{$this->table}\" ORDER BY seq")->fetchAll(\PDO::FETCH_COLUMN);
+    }
+
+    /**
+     * Every stored `(id, doc)` pair in insertion order for atomic batch transitions.
+     *
+     * @return list<array{id: string, doc: string}>
+     */
+    private function lockedIdDocs(): array
+    {
+        $rows = $this->run("SELECT id, doc FROM \"{$this->table}\" ORDER BY seq")->fetchAll(\PDO::FETCH_ASSOC);
+
+        return array_values(array_map(
+            static fn (array $row): array => ['id' => (string) $row['id'], 'doc' => (string) $row['doc']],
+            $rows,
+        ));
     }
 
     /**

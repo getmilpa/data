@@ -42,23 +42,25 @@ interface AtomicRepository extends RepositoryInterface
      * When no entity is stored under `$id`, `$transition` receives `null`. Returning `null` leaves
      * storage untouched (no write, no write observer event) and returns `null`. Returning a
      * replacement entity whose `id()` strictly matches `$id` persists it under the same locked id
-     * — supporting both atomic updates and atomic insert-if-absent — and returns the persisted
-     * entity.
+     * — supporting both atomic updates and atomic insert-if-absent — and returns a detached
+     * snapshot of the persisted entity.
      *
      * Fails closed with `\InvalidArgumentException` before writing anything if `$transition`
      * returns a value that is not an instance of this repository's entity class, carries a `null`
-     * id, or carries an id that does not strictly match `$id` (or the existing entity's stored id).
-     * If `$transition` throws, the lock or transaction rolls back cleanly with storage untouched
-     * and zero write observer events emitted.
+     * id, or carries an id that does not strictly match `$id` (or the pre-captured stored id when
+     * the row already existed). If `$transition` throws, the lock or transaction rolls back
+     * cleanly with storage untouched and zero write observer events emitted.
      *
-     * Callbacks must not call mutating or transition methods on the same repository while running:
-     * backend locks and transactions are held across the callback and are non-reentrant.
+     * Callbacks must be synchronous (never suspending across fibers) and must not invoke any
+     * method — read or write — on the same repository instance while running; re-entrant calls
+     * fail closed with `\LogicException`.
      *
      * @param callable(T|null): (T|null) $transition
      *
      * @throws \InvalidArgumentException when `$transition` returns an invalid entity type or mismatched id
+     * @throws \LogicException           when the callback re-enters the same repository instance
      *
-     * @return T|null the persisted entity when a transition occurred, or `null` when no transition occurred
+     * @return T|null a snapshot of the persisted entity when a transition occurred, or `null` otherwise
      */
     public function transition(int|string $id, callable $transition): ?EntityInterface;
 
@@ -67,22 +69,24 @@ interface AtomicRepository extends RepositoryInterface
      * persists only those returning a replacement entity.
      *
      * Returning `null` for an entity skips it. If no entity transitions, storage is not rewritten
-     * and zero write observer events are emitted. Returns the list of persisted entities that
-     * actually transitioned, in insertion order.
+     * and zero write observer events are emitted. Returns detached snapshots of the persisted
+     * entities that actually transitioned, in insertion order.
      *
      * Every replacement entity is validated and serialized before committing the batch: if any
      * callback throws, returns an invalid entity class, or returns a `null` or mismatched id, the
      * entire batch rolls back atomically with storage untouched and zero write observer events
      * emitted.
      *
-     * Callbacks must not call mutating or transition methods on the same repository while running:
-     * backend locks and transactions are held across the callback and are non-reentrant.
+     * Callbacks must be synchronous (never suspending across fibers) and must not invoke any
+     * method — read or write — on the same repository instance while running; re-entrant calls
+     * fail closed with `\LogicException`.
      *
      * @param callable(T): (T|null) $transition
      *
      * @throws \InvalidArgumentException when any `$transition` result has an invalid entity type or mismatched id
+     * @throws \LogicException           when the callback re-enters the same repository instance
      *
-     * @return list<T> persisted entities that actually transitioned, in insertion order
+     * @return list<T> snapshots of persisted entities that actually transitioned, in insertion order
      */
     public function transitionAll(callable $transition): array;
 }

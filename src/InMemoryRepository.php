@@ -26,8 +26,10 @@ namespace Milpa\Data;
  */
 final class InMemoryRepository implements AtomicRepository, PagesResults
 {
-    /** @var array<int|string, array<string,mixed>> */
+    /** @var array<int|string, string> JSON-encoded row snapshots keyed by id for deep isolation. */
     private array $rows = [];
+
+    private bool $inTransition = false;
 
     /**
      * @param class-string<T> $entityClass the entity class rows are rehydrated into via `fromArray()`
@@ -43,7 +45,11 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function find(int|string $id): ?EntityInterface
     {
-        return isset($this->rows[$id]) ? EntityDocument::hydrate($this->entityClass, $this->rows[$id]) : null;
+        EntityDocument::assertNotInTransition($this->inTransition);
+
+        return isset($this->rows[$id])
+            ? EntityDocument::hydrate($this->entityClass, EntityDocument::decodeSnapshot($this->rows[$id]))
+            : null;
     }
 
     /**
@@ -55,8 +61,9 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $id = $entity->id() ?? $this->nextId();
-        $this->rows[$id] = EntityDocument::prepareRow($entity, $id);
+        $this->rows[$id] = EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id));
 
         return $id;
     }
@@ -66,6 +73,7 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function delete(int|string $id): void
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         unset($this->rows[$id]);
     }
 
@@ -79,16 +87,35 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function transition(int|string $id, callable $transition): ?EntityInterface
     {
-        $current = isset($this->rows[$id]) ? EntityDocument::hydrate($this->entityClass, $this->rows[$id]) : null;
-        $next = $transition($current);
-        if ($next === null) {
-            return null;
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
+
+        try {
+            $current = null;
+            $storedId = null;
+            if (isset($this->rows[$id])) {
+                $current = EntityDocument::hydrate($this->entityClass, EntityDocument::decodeSnapshot($this->rows[$id]));
+                $storedId = EntityDocument::requireStoredId($current);
+                EntityDocument::assertKeyMatchesStoredId($id, $storedId);
+            }
+
+            $next = $transition($current);
+            if ($next === null) {
+                return null;
+            }
+
+            [, $encoded, $persisted] = EntityDocument::snapshotTransition(
+                $next,
+                $this->entityClass,
+                $id,
+                $storedId,
+            );
+            $this->rows[$id] = $encoded;
+
+            return $persisted;
+        } finally {
+            $this->inTransition = false;
         }
-
-        $validated = EntityDocument::validateTransition($next, $this->entityClass, $id, $current);
-        $this->rows[$id] = EntityDocument::prepareRow($validated, $id);
-
-        return $validated;
     }
 
     /**
@@ -101,12 +128,19 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function transitionAll(callable $transition): array
     {
-        [$updates, $transitioned] = EntityDocument::transitionRowMap($this->rows, $this->entityClass, $transition);
-        foreach ($updates as $key => $row) {
-            $this->rows[$key] = $row;
-        }
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
 
-        return $transitioned;
+        try {
+            [$updates, $transitioned] = EntityDocument::transitionJsonMap($this->rows, $this->entityClass, $transition);
+            foreach ($updates as $key => $encoded) {
+                $this->rows[$key] = $encoded;
+            }
+
+            return $transitioned;
+        } finally {
+            $this->inTransition = false;
+        }
     }
 
     /**
@@ -116,7 +150,9 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function all(): array
     {
-        return EntityDocument::hydrateAll($this->entityClass, $this->rows);
+        EntityDocument::assertNotInTransition($this->inTransition);
+
+        return EntityDocument::hydrateAll($this->entityClass, $this->decodedRows());
     }
 
     /**
@@ -125,6 +161,8 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function nextId(): int
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return EntityDocument::nextIntId($this->rows);
     }
 
@@ -137,7 +175,9 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function query(array $criteria): array
     {
-        return EntityDocument::queryEntities($this->entityClass, $this->rows, $criteria);
+        EntityDocument::assertNotInTransition($this->inTransition);
+
+        return EntityDocument::queryEntities($this->entityClass, $this->decodedRows(), $criteria);
     }
 
     /**
@@ -153,6 +193,16 @@ final class InMemoryRepository implements AtomicRepository, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
-        return EntityDocument::pageEntities($this->entityClass, $this->rows, $criteria, $limit, $offset);
+        EntityDocument::assertNotInTransition($this->inTransition);
+
+        return EntityDocument::pageEntities($this->entityClass, $this->decodedRows(), $criteria, $limit, $offset);
+    }
+
+    /**
+     * @return array<int|string, array<string, mixed>>
+     */
+    private function decodedRows(): array
+    {
+        return array_map(EntityDocument::decodeSnapshot(...), $this->rows);
     }
 }

@@ -22,8 +22,11 @@ namespace Milpa\Data;
  *
  * Notifications fire strictly AFTER the underlying backend commits: if the wrapped repository
  * throws during `save()`, `delete()`, `transition()`, or `transitionAll()`, no observer is called.
- * On `delete()`, the event fires whenever the backend call returns cleanly (even if the id was
- * absent) so cache invalidators and downstream consumers stay O(1) and race-free without an extra
+ * Conversely, because observers run post-commit, an exception thrown by an observer propagates
+ * while leaving the already-committed storage change intact and stopping notification of any
+ * remaining observers or batch events — callers must not blindly retry assuming a rollback. On
+ * `delete()`, the event fires whenever the backend call returns cleanly (even if the id was absent)
+ * so cache invalidators and downstream consumers stay O(1) and race-free without an extra
  * pre-delete read.
  *
  * @template T of EntityInterface
@@ -35,6 +38,8 @@ final class ObservingRepository implements AtomicRepository, PagesResults
 {
     /** @var list<WriteObserverInterface> */
     private readonly array $observers;
+
+    private bool $inTransition = false;
 
     /**
      * @param RepositoryInterface<T> $inner        the underlying repository backend
@@ -56,6 +61,8 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function find(int|string $id): ?EntityInterface
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return $this->inner->find($id);
     }
 
@@ -67,6 +74,7 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $id = $this->inner->save($entity);
         $this->notify(new WriteEvent(WriteKind::Saved, $this->entityClass, $id, $entity));
 
@@ -79,13 +87,15 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function delete(int|string $id): void
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $this->inner->delete($id);
         $this->notify(new WriteEvent(WriteKind::Deleted, $this->entityClass, $id));
     }
 
     /**
      * Atomically transitions the entity stored under `$id` through the inner repository, then
-     * notifies all observers strictly after commit when a replacement entity was persisted.
+     * notifies all observers strictly after commit when a replacement entity was persisted. If an
+     * observer throws, storage remains committed and remaining observers are not notified.
      *
      * @param callable(T|null): (T|null) $transition
      *
@@ -93,7 +103,16 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function transition(int|string $id, callable $transition): ?EntityInterface
     {
-        $persisted = $this->atomicInner()->transition($id, $transition);
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $inner = $this->atomicInner();
+        $this->inTransition = true;
+
+        try {
+            $persisted = $inner->transition($id, $transition);
+        } finally {
+            $this->inTransition = false;
+        }
+
         if ($persisted !== null) {
             $this->notify(new WriteEvent(WriteKind::Saved, $this->entityClass, $id, $persisted));
         }
@@ -103,7 +122,8 @@ final class ObservingRepository implements AtomicRepository, PagesResults
 
     /**
      * Atomically transitions stored entities through the inner repository, then notifies all
-     * observers in insertion order strictly after commit — only for entities that transitioned.
+     * observers in insertion order strictly after commit — only for entities that transitioned. If
+     * an observer throws, the batch remains committed and remaining notifications are skipped.
      *
      * @param callable(T): (T|null) $transition
      *
@@ -111,7 +131,16 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function transitionAll(callable $transition): array
     {
-        $persisted = $this->atomicInner()->transitionAll($transition);
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $inner = $this->atomicInner();
+        $this->inTransition = true;
+
+        try {
+            $persisted = $inner->transitionAll($transition);
+        } finally {
+            $this->inTransition = false;
+        }
+
         foreach ($persisted as $entity) {
             $entityId = EntityDocument::requireStoredId($entity);
             $this->notify(new WriteEvent(WriteKind::Saved, $this->entityClass, $entityId, $entity));
@@ -127,6 +156,8 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function all(): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return $this->inner->all();
     }
 
@@ -135,6 +166,8 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function nextId(): int|string
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return $this->inner->nextId();
     }
 
@@ -147,6 +180,8 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function query(array $criteria): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return $this->inner->query($criteria);
     }
 
@@ -162,6 +197,8 @@ final class ObservingRepository implements AtomicRepository, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         if ($this->inner instanceof PagesResults) {
             /** @var list<T> */
             return $this->inner->page($criteria, $limit, $offset);
