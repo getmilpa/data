@@ -10,7 +10,7 @@ permissions:
 jobs:
   rc:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-please--')
-    uses: getmilpa/devtools/.github/workflows/pre-release-rc.yml@b76dbc9ec233fd16e86a1dec3ba6e4687ccc2414
+    uses: getmilpa/devtools/.github/workflows/pre-release-rc.yml@ef3495781be17c9c9bff9d4740c27e65c9dae115
     with:
       package: milpa/data
       profile: capability
