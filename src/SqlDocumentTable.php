@@ -15,7 +15,7 @@ declare(strict_types=1);
 namespace Milpa\Data;
 
 /**
- * The two SQL backends share a table naming rule, ID allocation and document matching.
+ * The two SQL backends share a table naming rule and SQL-text ID allocation.
  *
  * @internal
  */
@@ -53,22 +53,5 @@ final class SqlDocumentTable
         }
 
         return $intIds === [] ? 1 : max($intIds) + 1;
-    }
-
-    /**
-     * Match every criterion by strict equality on the decoded document.
-     *
-     * @param array<string,mixed> $row
-     * @param array<string,mixed> $criteria
-     */
-    public static function matches(array $row, array $criteria): bool
-    {
-        foreach ($criteria as $key => $value) {
-            if (!array_key_exists($key, $row) || $row[$key] !== $value) {
-                return false;
-            }
-        }
-
-        return true;
     }
 }

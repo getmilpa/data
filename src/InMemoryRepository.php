@@ -21,13 +21,15 @@ namespace Milpa\Data;
  *
  * @template T of EntityInterface
  *
- * @implements RepositoryInterface<T>
+ * @implements AtomicRepository<T>
  * @implements PagesResults<T>
  */
-final class InMemoryRepository implements RepositoryInterface, PagesResults
+final class InMemoryRepository implements AtomicRepository, PagesResults
 {
-    /** @var array<int|string, array<string,mixed>> */
+    /** @var array<int|string, string> JSON-encoded row snapshots keyed by id for deep isolation. */
     private array $rows = [];
+
+    private bool $inTransition = false;
 
     /**
      * @param class-string<T> $entityClass the entity class rows are rehydrated into via `fromArray()`
@@ -43,7 +45,11 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function find(int|string $id): ?EntityInterface
     {
-        return isset($this->rows[$id]) ? $this->hydrate($this->rows[$id]) : null;
+        EntityDocument::assertNotInTransition($this->inTransition);
+
+        return isset($this->rows[$id])
+            ? EntityDocument::hydrate($this->entityClass, EntityDocument::decodeSnapshot($this->rows[$id]))
+            : null;
     }
 
     /**
@@ -55,11 +61,9 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $id = $entity->id() ?? $this->nextId();
-
-        $row = $entity->toArray();
-        $row['id'] = $id;
-        $this->rows[$id] = $row;
+        $this->rows[$id] = EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id));
 
         return $id;
     }
@@ -69,7 +73,74 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function delete(int|string $id): void
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         unset($this->rows[$id]);
+    }
+
+    /**
+     * Atomically reads one entity by `$id`, invokes `$transition`, and persists only if it returns
+     * a replacement entity. Returning `null` leaves memory untouched.
+     *
+     * @param callable(T|null): (T|null) $transition
+     *
+     * @return T|null
+     */
+    public function transition(int|string $id, callable $transition): ?EntityInterface
+    {
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
+
+        try {
+            $current = null;
+            $storedId = null;
+            if (isset($this->rows[$id])) {
+                $current = EntityDocument::hydrate($this->entityClass, EntityDocument::decodeSnapshot($this->rows[$id]));
+                $storedId = EntityDocument::requireStoredId($current);
+                EntityDocument::assertKeyMatchesStoredId($id, $storedId);
+            }
+
+            $next = $transition($current);
+            if ($next === null) {
+                return null;
+            }
+
+            [, $encoded, $persisted] = EntityDocument::snapshotTransition(
+                $next,
+                $this->entityClass,
+                $id,
+                $storedId,
+            );
+            $this->rows[$id] = $encoded;
+
+            return $persisted;
+        } finally {
+            $this->inTransition = false;
+        }
+    }
+
+    /**
+     * Atomically reads all stored entities in insertion order, invokes `$transition` for each, and
+     * commits the changed rows only after every callback and validation succeeds.
+     *
+     * @param callable(T): (T|null) $transition
+     *
+     * @return list<T>
+     */
+    public function transitionAll(callable $transition): array
+    {
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
+
+        try {
+            [$updates, $transitioned] = EntityDocument::transitionJsonMap($this->rows, $this->entityClass, $transition);
+            foreach ($updates as $key => $encoded) {
+                $this->rows[$key] = $encoded;
+            }
+
+            return $transitioned;
+        } finally {
+            $this->inTransition = false;
+        }
     }
 
     /**
@@ -79,7 +150,9 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function all(): array
     {
-        return array_values(array_map($this->hydrate(...), $this->rows));
+        EntityDocument::assertNotInTransition($this->inTransition);
+
+        return EntityDocument::hydrateAll($this->entityClass, $this->decodedRows());
     }
 
     /**
@@ -88,9 +161,9 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function nextId(): int
     {
-        $intIds = array_filter(array_keys($this->rows), static fn (int|string $id): bool => is_int($id));
+        EntityDocument::assertNotInTransition($this->inTransition);
 
-        return $intIds === [] ? 1 : max($intIds) + 1;
+        return EntityDocument::nextIntId($this->rows);
     }
 
     /**
@@ -102,12 +175,9 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function query(array $criteria): array
     {
-        $matches = array_filter(
-            $this->rows,
-            fn (array $row): bool => $this->matches($row, $criteria),
-        );
+        EntityDocument::assertNotInTransition($this->inTransition);
 
-        return array_values(array_map($this->hydrate(...), $matches));
+        return EntityDocument::queryEntities($this->entityClass, $this->decodedRows(), $criteria);
     }
 
     /**
@@ -123,57 +193,16 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
-        self::assertBounds($limit, $offset);
+        EntityDocument::assertNotInTransition($this->inTransition);
 
-        $matches = array_values(array_filter(
-            $this->rows,
-            fn (array $row): bool => $this->matches($row, $criteria),
-        ));
-
-        return array_map($this->hydrate(...), \array_slice($matches, $offset, $limit));
+        return EntityDocument::pageEntities($this->entityClass, $this->decodedRows(), $criteria, $limit, $offset);
     }
 
     /**
-     * Refuses a bound that has no meaning, where it is written.
-     *
-     * A negative limit or offset is a caller's bug — clamping it to zero would answer an empty page and
-     * let the bug travel.
+     * @return array<int|string, array<string, mixed>>
      */
-    private static function assertBounds(int $limit, int $offset): void
+    private function decodedRows(): array
     {
-        if ($limit < 0) {
-            throw new \InvalidArgumentException('A page limit cannot be negative, got ' . $limit . '.');
-        }
-
-        if ($offset < 0) {
-            throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
-        }
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     * @param array<string,mixed> $criteria
-     */
-    private function matches(array $row, array $criteria): bool
-    {
-        foreach ($criteria as $key => $value) {
-            if (!array_key_exists($key, $row) || $row[$key] !== $value) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     *
-     * @return T
-     */
-    private function hydrate(array $row): EntityInterface
-    {
-        $entityClass = $this->entityClass;
-
-        return $entityClass::fromArray($row);
+        return array_map(EntityDocument::decodeSnapshot(...), $this->rows);
     }
 }

@@ -42,12 +42,14 @@ namespace Milpa\Data;
  *
  * @template T of EntityInterface
  *
- * @implements RepositoryInterface<T>
+ * @implements AtomicRepository<T>
  * @implements PagesResults<T>
  */
-final class SqliteRepository implements RepositoryInterface, PagesResults
+final class SqliteRepository implements AtomicRepository, PagesResults
 {
     private ?\PDO $pdo = null;
+
+    private bool $inTransition = false;
 
     /** The table rows of `$entityClass` live in — see {@see SqlDocumentTable::nameFor()} for the derivation. */
     private readonly string $table;
@@ -96,12 +98,13 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function find(int|string $id): ?EntityInterface
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $doc = $this->run(
             "SELECT doc FROM \"{$this->table}\" WHERE id = :id",
             ['id' => (string) $id],
         )->fetchColumn();
 
-        return \is_string($doc) ? $this->hydrate($this->decode($doc)) : null;
+        return \is_string($doc) ? $this->hydrateDoc($doc) : null;
     }
 
     /**
@@ -116,34 +119,16 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
-        $pdo = $this->pdo();
+        EntityDocument::assertNotInTransition($this->inTransition);
 
-        $pdo->exec('BEGIN IMMEDIATE');
-
-        try {
+        return $this->inImmediateTransaction(function () use ($entity): array {
             $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIds());
-
-            $row = $entity->toArray();
-            $row['id'] = $id;
-
             // Encode BEFORE writing: if encoding throws, the transaction rolls back with the
             // stored rows untouched — the same discipline as FileRepository's encode-before-truncate.
-            $doc = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            $this->upsert($id, EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id)));
 
-            $this->run(
-                "INSERT INTO \"{$this->table}\" (id, doc) VALUES (:id, :doc)"
-                . ' ON CONFLICT(id) DO UPDATE SET doc = excluded.doc',
-                ['id' => (string) $id, 'doc' => $doc],
-            );
-
-            $pdo->exec('COMMIT');
-        } catch (\Throwable $e) {
-            $pdo->exec('ROLLBACK');
-
-            throw $e;
-        }
-
-        return $id;
+            return [true, $id];
+        });
     }
 
     /**
@@ -151,7 +136,110 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function delete(int|string $id): void
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
         $this->run("DELETE FROM \"{$this->table}\" WHERE id = :id", ['id' => (string) $id]);
+    }
+
+    /**
+     * Atomically reads one entity by `$id`, invokes `$transition`, and persists only if it returns
+     * a replacement entity — inside one `BEGIN IMMEDIATE` transaction so concurrent processes
+     * serialize cleanly. Returning `null` rolls back without writing.
+     *
+     * @param callable(T|null): (T|null) $transition
+     *
+     * @return T|null
+     */
+    public function transition(int|string $id, callable $transition): ?EntityInterface
+    {
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
+
+        try {
+            return $this->inImmediateTransaction(function () use ($id, $transition): array {
+                $row = $this->run(
+                    "SELECT id, doc FROM \"{$this->table}\" WHERE id = :id",
+                    ['id' => (string) $id],
+                )->fetch(\PDO::FETCH_ASSOC);
+
+                $physicalId = \is_array($row) ? (string) $row['id'] : null;
+                $doc = \is_array($row) ? (string) $row['doc'] : null;
+
+                $result = EntityDocument::transitionSqlRow(
+                    $physicalId,
+                    $doc,
+                    $this->entityClass,
+                    $id,
+                    $this->decode(...),
+                    $transition,
+                );
+                if ($result === null) {
+                    return [false, null];
+                }
+
+                if ($physicalId === null) {
+                    $this->run(
+                        "INSERT INTO \"{$this->table}\" (id, doc) VALUES (:id, :doc)",
+                        ['id' => (string) $id, 'doc' => $result[0]],
+                    );
+                } else {
+                    $this->run(
+                        "UPDATE \"{$this->table}\" SET doc = :doc WHERE id = :id",
+                        ['id' => $physicalId, 'doc' => $result[0]],
+                    );
+                }
+
+                return [true, $result[1]];
+            });
+        } finally {
+            $this->inTransition = false;
+        }
+    }
+
+    /**
+     * Atomically reads all stored entities in insertion order, invokes `$transition` for each, and
+     * updates only changed rows — inside one `BEGIN IMMEDIATE` transaction. Returning `null` for
+     * every entity rolls back without writing.
+     *
+     * @param callable(T): (T|null) $transition
+     *
+     * @return list<T>
+     */
+    public function transitionAll(callable $transition): array
+    {
+        EntityDocument::assertNotInTransition($this->inTransition);
+        $this->inTransition = true;
+
+        try {
+            return $this->inImmediateTransaction(function () use ($transition): array {
+                [$updates, $transitioned] = EntityDocument::transitionSqlBatch(
+                    $this->lockedIdDocs(),
+                    $this->entityClass,
+                    $this->decode(...),
+                    $transition,
+                );
+                if ($updates === []) {
+                    return [false, []];
+                }
+
+                $statement = $this->prepare("UPDATE \"{$this->table}\" SET doc = :doc WHERE id = :id");
+                foreach ($updates as $update) {
+                    $statement->execute($update);
+                }
+
+                return [true, $transitioned];
+            });
+        } finally {
+            $this->inTransition = false;
+        }
+    }
+
+    private function upsert(int|string $id, string $doc): void
+    {
+        $this->run(
+            "INSERT INTO \"{$this->table}\" (id, doc) VALUES (:id, :doc)"
+            . ' ON CONFLICT(id) DO UPDATE SET doc = excluded.doc',
+            ['id' => (string) $id, 'doc' => $doc],
+        );
     }
 
     /**
@@ -163,10 +251,9 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function all(): array
     {
-        return array_map(
-            fn (string $doc): EntityInterface => $this->hydrate($this->decode($doc)),
-            $this->docs(),
-        );
+        EntityDocument::assertNotInTransition($this->inTransition);
+
+        return array_map($this->hydrateDoc(...), $this->docs());
     }
 
     /**
@@ -178,6 +265,8 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function nextId(): int
     {
+        EntityDocument::assertNotInTransition($this->inTransition);
+
         return SqlDocumentTable::nextIdFrom($this->storedIds());
     }
 
@@ -194,12 +283,9 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function query(array $criteria): array
     {
-        $matches = array_filter(
-            array_map($this->decode(...), $this->docs()),
-            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
-        );
+        EntityDocument::assertNotInTransition($this->inTransition);
 
-        return array_values(array_map($this->hydrate(...), $matches));
+        return EntityDocument::queryEntities($this->entityClass, array_map($this->decode(...), $this->docs()), $criteria);
     }
 
     /**
@@ -218,21 +304,48 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
-        self::assertBounds($limit, $offset);
+        EntityDocument::assertNotInTransition($this->inTransition);
+        EntityDocument::assertPageBounds($limit, $offset);
 
         if ($criteria === []) {
-            return array_map(
-                fn (string $doc): EntityInterface => $this->hydrate($this->decode($doc)),
-                $this->boundedDocs($limit, $offset),
-            );
+            return array_map($this->hydrateDoc(...), $this->boundedDocs($limit, $offset));
         }
 
-        $matches = array_values(array_filter(
-            array_map($this->decode(...), $this->docs()),
-            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
-        ));
+        return EntityDocument::pageEntities($this->entityClass, array_map($this->decode(...), $this->docs()), $criteria, $limit, $offset);
+    }
 
-        return array_map($this->hydrate(...), \array_slice($matches, $offset, $limit));
+    /**
+     * Runs `$operation` inside an immediate SQLite transaction, committing only when it returns
+     * `[true, $result]` and rolling back cleanly on no-op or failure.
+     *
+     * Uses an explicit `$started` flag instead of `PDO::inTransaction()` because PHP 8.3's
+     * `pdo_sqlite` leaves `inTransaction()` false after raw `exec('BEGIN IMMEDIATE')`.
+     *
+     * @template R
+     *
+     * @param callable(): array{bool, R} $operation
+     *
+     * @return R
+     */
+    private function inImmediateTransaction(callable $operation): mixed
+    {
+        $pdo = $this->pdo();
+        $pdo->exec('BEGIN IMMEDIATE');
+
+        try {
+            [$commit, $result] = $operation();
+            $pdo->exec($commit ? 'COMMIT' : 'ROLLBACK');
+
+            return $result;
+        } catch (\Throwable $e) {
+            try {
+                $pdo->exec('ROLLBACK');
+            } catch (\Throwable) {
+                // SQLite may have already rolled back on an I/O or constraint error; preserve $e.
+            }
+
+            throw $e;
+        }
     }
 
     /**
@@ -257,32 +370,11 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     }
 
     /**
-     * Refuses a bound that has no meaning, where it is written.
-     *
-     * A negative limit or offset is a caller's bug — clamping it to zero would answer an empty page and
-     * let the bug travel.
-     */
-    private static function assertBounds(int $limit, int $offset): void
-    {
-        if ($limit < 0) {
-            throw new \InvalidArgumentException('A page limit cannot be negative, got ' . $limit . '.');
-        }
-
-        if ($offset < 0) {
-            throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
-        }
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     *
      * @return T
      */
-    private function hydrate(array $row): EntityInterface
+    private function hydrateDoc(string $doc): EntityInterface
     {
-        $entityClass = $this->entityClass;
-
-        return $entityClass::fromArray($row);
+        return EntityDocument::hydrate($this->entityClass, $this->decode($doc));
     }
 
     /**
@@ -293,15 +385,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     private function decode(string $doc): array
     {
-        $row = json_decode($doc, true);
-
-        if (!\is_array($row)) {
-            throw new \RuntimeException(
-                "Corrupt document in SQLite table '{$this->table}' ({$this->dbPath}): expected a JSON object, got: {$doc}",
-            );
-        }
-
-        return $row;
+        return EntityDocument::decodeObject($doc, "SQLite table '{$this->table}' ({$this->dbPath})");
     }
 
     /**
@@ -316,6 +400,21 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     }
 
     /**
+     * Every stored `(id, doc)` pair in insertion order for atomic batch transitions.
+     *
+     * @return list<array{id: string, doc: string}>
+     */
+    private function lockedIdDocs(): array
+    {
+        $rows = $this->run("SELECT id, doc FROM \"{$this->table}\" ORDER BY seq")->fetchAll(\PDO::FETCH_ASSOC);
+
+        return array_values(array_map(
+            static fn (array $row): array => ['id' => (string) $row['id'], 'doc' => (string) $row['doc']],
+            $rows,
+        ));
+    }
+
+    /**
      * Every stored id, in its TEXT form.
      *
      * @return list<string>
@@ -327,6 +426,19 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     }
 
     /**
+     * Prepares `$sql` on the repository's SQLite connection.
+     */
+    private function prepare(string $sql): \PDOStatement
+    {
+        $statement = $this->pdo()->prepare($sql);
+        if ($statement === false) {
+            throw new \RuntimeException("Unable to prepare SQLite statement over: {$this->dbPath}");
+        }
+
+        return $statement;
+    }
+
+    /**
      * Prepares and executes `$sql` with `$params` bound — every value that touches SQL goes
      * through here as a bound parameter, never interpolated.
      *
@@ -334,11 +446,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     private function run(string $sql, array $params = []): \PDOStatement
     {
-        $statement = $this->pdo()->prepare($sql);
-        if ($statement === false) {
-            throw new \RuntimeException("Unable to prepare SQLite statement over: {$this->dbPath}");
-        }
-
+        $statement = $this->prepare($sql);
         $statement->execute($params);
 
         return $statement;
@@ -379,16 +487,8 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
             );
         }
 
-        $dir = \dirname($this->dbPath);
-        // The failure is handled right below, with a message naming the
-        // directory and what to do about it; PHP's own warning adds nothing
-        // and reaches a log the caller may never read.
-        if (!$readOnly && !is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
-            throw new \RuntimeException(
-                "Unable to create database directory: {$dir}" . PHP_EOL
-                . 'Why it matters: SQLite keeps the whole database in one file, and that file cannot exist until its directory does.' . PHP_EOL
-                . "Fixes: create the directory yourself (mkdir -p {$dir}), fix the permissions that stopped PHP from creating it, or point SqliteRepository at a writable path.",
-            );
+        if (!$readOnly) {
+            $this->ensureDirectory();
         }
 
         $options = [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION];
@@ -414,5 +514,20 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         $pdo->exec('PRAGMA busy_timeout = 5000');
 
         return $pdo;
+    }
+
+    private function ensureDirectory(): void
+    {
+        $dir = \dirname($this->dbPath);
+        // The failure is handled right below, with a message naming the
+        // directory and what to do about it; PHP's own warning adds nothing
+        // and reaches a log the caller may never read.
+        if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+            throw new \RuntimeException(
+                "Unable to create database directory: {$dir}" . PHP_EOL
+                . 'Why it matters: SQLite keeps the whole database in one file, and that file cannot exist until its directory does.' . PHP_EOL
+                . "Fixes: create the directory yourself (mkdir -p {$dir}), fix the permissions that stopped PHP from creating it, or point SqliteRepository at a writable path.",
+            );
+        }
     }
 }

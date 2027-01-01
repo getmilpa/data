@@ -83,18 +83,40 @@ $reread->query(['status' => 'draft']); // [Article{id: 1, title: 'Hello Milpa', 
 | **Concurrency** | Every mutation runs under an exclusive `flock` held across the whole read-modify-write cycle, and every read takes a shared lock — concurrent processes over the same file can neither observe a torn write nor lose each other's rows. | SQLite's own locking; every save runs inside an immediate transaction held across id assignment and the write, so concurrent savers can neither mint the same fresh id nor lose each other's rows. | InnoDB row locking: fresh-id assignment runs a locking read (`SELECT … FOR UPDATE`) inside a transaction, and re-saves ride the upsert's own row lock — concurrent savers can neither mint the same fresh id nor lose each other's rows. | Single-process by construction: the array is never shared beyond the instance. |
 | **Use it for** | Real persistence — no database, no ORM, no infrastructure to stand up. | Real persistence with a real database file — still zero migrations and zero infrastructure; needs only `ext-pdo_sqlite`. | Production persistence on a shared database server — still zero migrations; needs `ext-pdo_mysql` and a MySQL to talk to. | Tests, and zero-file consumers that don't need durability. |
 
-All four implement the same six-method `RepositoryInterface` (`find()`, `save()`, `delete()`,
-`all()`, `nextId()`, `query()`), verified by one shared contract test suite
-(`RepositoryContractTestCase`) so behavior — id assignment, equality querying, insertion order
-of `all()`, isolation between entities — never drifts between backends.
+All four implement `AtomicRepository` (which extends the six-method `RepositoryInterface`:
+`find()`, `save()`, `delete()`, `all()`, `nextId()`, `query()`, plus `transition()` and
+`transitionAll()`), verified by one shared contract test suite (`RepositoryContractTestCase`) so
+behavior — id assignment, atomic transitions, equality querying, insertion order of `all()`,
+isolation between entities — never drifts between backends.
 
-## Concurrency boundary
+## Concurrency boundary & atomic transitions
 
-`RepositoryInterface` provides atomicity for each individual `save()`. It provides no
-multi-entity transaction and holds no lock across a read-compute-write cycle. Two processes can
-read the same recent articles, choose the same next slot and each complete a valid save.
+Every backend — and `ObservingRepository` / `RepositoryFactory::fromConfig()` — implements
+`AtomicRepository` for single-repository atomic read-modify-write transitions:
 
-For a compound operation on SQLite, use the optional [`milpa/sql` v0.3.0](https://github.com/getmilpa/sql/tree/v0.3.0)
+- `transition(int|string $id, callable $transition): ?EntityInterface` reads the current entity
+  (or `null` when absent), runs `$transition` under the backend's lock (`flock(LOCK_EX)` on file,
+  `BEGIN IMMEDIATE` on SQLite, `SELECT … FOR UPDATE` inside a transaction on MySQL, atomic memory
+  update in memory), and persists only when a replacement entity is returned. Returning `null` is a
+  no-op with zero writes and zero `WriteEvent` notifications.
+- `transitionAll(callable $transition): array` reads every stored entity in insertion order under
+  one lock/transaction, runs `$transition` for each, validates and serializes every replacement
+  before committing, and returns only the entities that transitioned. Any thrown exception or
+  mismatched id rolls back the entire batch atomically.
+
+```php
+$published = $repo->transition($id, static function (?Article $article): ?Article {
+    if ($article === null || $article->status !== 'draft') {
+        return null; // no-op: no write, no WriteEvent
+    }
+
+    return new Article($article->id, $article->title, 'published');
+});
+```
+
+`AtomicRepository` covers single-repository atomic transitions. It does not coordinate transactions
+across multiple repositories. For a multi-repository compound operation on SQLite, use the optional
+[`milpa/sql` v0.3.0](https://github.com/getmilpa/sql/tree/v0.3.0)
 `Milpa\Sql\TransactionalRepository`. Bind every participating repository to the same `PdoConnection`
 and start its outer `immediateTransaction()` **before the first read**. Compute the decision and
 perform the writes inside that callback. This reserves the SQLite writer for the whole operation.

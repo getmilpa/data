@@ -15,10 +15,13 @@ declare(strict_types=1);
 namespace Milpa\Data;
 
 /**
- * Subscriber notified by {@see ObservingRepository} after a `save()` or `delete()` commits.
+ * Subscriber notified by {@see ObservingRepository} after a `save()`, `delete()`, `transition()`,
+ * or `transitionAll()` commits.
  *
  * Cache tag invalidators, URL history recorders, and audit sinks implement this seam to react to
- * persistence writes without coupling to any concrete storage backend.
+ * persistence writes without coupling to any concrete storage backend. Notifications fire strictly
+ * after storage commits; if a subscriber throws, the write remains committed and remaining
+ * subscribers are not notified.
  */
 interface WriteObserverInterface
 {

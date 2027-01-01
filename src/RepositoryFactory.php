@@ -57,7 +57,7 @@ final class RepositoryFactory
      * @param class-string<T>             $entityClass the entity class the repository is bound to
      * @param WriteObserverInterface|null $observer    optional write observer; when provided, wraps the backend in {@see ObservingRepository}
      *
-     * @return RepositoryInterface<T>
+     * @return AtomicRepository<T>
      *
      * @throws \InvalidArgumentException when the driver is missing or unknown, or a driver-specific required key is absent
      */
@@ -65,7 +65,26 @@ final class RepositoryFactory
         array $storage,
         string $entityClass,
         ?WriteObserverInterface $observer = null,
-    ): RepositoryInterface {
+    ): AtomicRepository {
+        $repository = self::createBackend($storage, $entityClass);
+
+        return $observer !== null
+            ? new ObservingRepository($repository, $entityClass, $observer)
+            : $repository;
+    }
+
+    /**
+     * Instantiates the concrete repository backend described by `$storage`.
+     *
+     * @template T of EntityInterface
+     *
+     * @param array<string, mixed> $storage
+     * @param class-string<T>      $entityClass
+     *
+     * @return AtomicRepository<T>
+     */
+    private static function createBackend(array $storage, string $entityClass): AtomicRepository
+    {
         $driver = $storage['driver'] ?? null;
 
         if ($driver === null || $driver === '') {
@@ -77,7 +96,7 @@ final class RepositoryFactory
             );
         }
 
-        $repository = match ($driver) {
+        return match ($driver) {
             'file' => new FileRepository(
                 self::requiredString($storage, 'path', 'file', "'path' => '/var/data/<collection>.json' — the JSON collection file"),
                 $entityClass,
@@ -99,18 +118,22 @@ final class RepositoryFactory
                 self::optionalString($storage, 'password'),
             ),
             'memory' => new InMemoryRepository($entityClass),
-            default => throw new \InvalidArgumentException(
-                'RepositoryFactory does not know the storage driver '
-                . (\is_string($driver) ? "'{$driver}'" : 'of type ' . get_debug_type($driver)) . '.' . PHP_EOL
-                . 'Why it matters: storage.driver is the one config line that picks the persistence backend — '
-                . 'an unrecognized value means no repository can be constructed at all.' . PHP_EOL
-                . self::VALID_DRIVERS,
-            ),
+            default => self::unknownDriver($driver),
         };
+    }
 
-        return $observer !== null
-            ? new ObservingRepository($repository, $entityClass, $observer)
-            : $repository;
+    /**
+     * Throws the teaching exception for an unrecognized `storage.driver` value.
+     */
+    private static function unknownDriver(mixed $driver): never
+    {
+        throw new \InvalidArgumentException(
+            'RepositoryFactory does not know the storage driver '
+            . (\is_string($driver) ? "'{$driver}'" : 'of type ' . get_debug_type($driver)) . '.' . PHP_EOL
+            . 'Why it matters: storage.driver is the one config line that picks the persistence backend — '
+            . 'an unrecognized value means no repository can be constructed at all.' . PHP_EOL
+            . self::VALID_DRIVERS,
+        );
     }
 
     /**
