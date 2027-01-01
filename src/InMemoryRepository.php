@@ -43,7 +43,7 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function find(int|string $id): ?EntityInterface
     {
-        return isset($this->rows[$id]) ? $this->hydrate($this->rows[$id]) : null;
+        return isset($this->rows[$id]) ? EntityDocument::hydrate($this->entityClass, $this->rows[$id]) : null;
     }
 
     /**
@@ -56,10 +56,7 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
     public function save(EntityInterface $entity): int|string
     {
         $id = $entity->id() ?? $this->nextId();
-
-        $row = $entity->toArray();
-        $row['id'] = $id;
-        $this->rows[$id] = $row;
+        $this->rows[$id] = EntityDocument::prepareRow($entity, $id);
 
         return $id;
     }
@@ -79,7 +76,7 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function all(): array
     {
-        return array_values(array_map($this->hydrate(...), $this->rows));
+        return EntityDocument::hydrateAll($this->entityClass, $this->rows);
     }
 
     /**
@@ -88,9 +85,7 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function nextId(): int
     {
-        $intIds = array_filter(array_keys($this->rows), static fn (int|string $id): bool => is_int($id));
-
-        return $intIds === [] ? 1 : max($intIds) + 1;
+        return EntityDocument::nextIntId($this->rows);
     }
 
     /**
@@ -102,12 +97,7 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function query(array $criteria): array
     {
-        $matches = array_filter(
-            $this->rows,
-            fn (array $row): bool => $this->matches($row, $criteria),
-        );
-
-        return array_values(array_map($this->hydrate(...), $matches));
+        return EntityDocument::queryEntities($this->entityClass, $this->rows, $criteria);
     }
 
     /**
@@ -123,57 +113,6 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
-        self::assertBounds($limit, $offset);
-
-        $matches = array_values(array_filter(
-            $this->rows,
-            fn (array $row): bool => $this->matches($row, $criteria),
-        ));
-
-        return array_map($this->hydrate(...), \array_slice($matches, $offset, $limit));
-    }
-
-    /**
-     * Refuses a bound that has no meaning, where it is written.
-     *
-     * A negative limit or offset is a caller's bug — clamping it to zero would answer an empty page and
-     * let the bug travel.
-     */
-    private static function assertBounds(int $limit, int $offset): void
-    {
-        if ($limit < 0) {
-            throw new \InvalidArgumentException('A page limit cannot be negative, got ' . $limit . '.');
-        }
-
-        if ($offset < 0) {
-            throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
-        }
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     * @param array<string,mixed> $criteria
-     */
-    private function matches(array $row, array $criteria): bool
-    {
-        foreach ($criteria as $key => $value) {
-            if (!array_key_exists($key, $row) || $row[$key] !== $value) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     *
-     * @return T
-     */
-    private function hydrate(array $row): EntityInterface
-    {
-        $entityClass = $this->entityClass;
-
-        return $entityClass::fromArray($row);
+        return EntityDocument::pageEntities($this->entityClass, $this->rows, $criteria, $limit, $offset);
     }
 }

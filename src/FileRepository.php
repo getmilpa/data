@@ -54,7 +54,7 @@ final class FileRepository implements RepositoryInterface, PagesResults
     {
         $row = $this->load()[$id] ?? null;
 
-        return $row === null ? null : $this->hydrate($row);
+        return $row === null ? null : EntityDocument::hydrate($this->entityClass, $row);
     }
 
     /**
@@ -69,12 +69,9 @@ final class FileRepository implements RepositoryInterface, PagesResults
     public function save(EntityInterface $entity): int|string
     {
         /** @var int|string */
-        return $this->mutate(function (array $rows) use ($entity): array {
-            $id = $entity->id() ?? $this->nextIdFrom($rows);
-
-            $row = $entity->toArray();
-            $row['id'] = $id;
-            $rows[$id] = $row;
+        return $this->mutate(static function (array $rows) use ($entity): array {
+            $id = $entity->id() ?? EntityDocument::nextIntId($rows);
+            $rows[$id] = EntityDocument::prepareRow($entity, $id);
 
             return [$rows, $id];
         });
@@ -101,7 +98,7 @@ final class FileRepository implements RepositoryInterface, PagesResults
      */
     public function all(): array
     {
-        return array_values(array_map($this->hydrate(...), $this->load()));
+        return EntityDocument::hydrateAll($this->entityClass, $this->load());
     }
 
     /**
@@ -110,7 +107,7 @@ final class FileRepository implements RepositoryInterface, PagesResults
      */
     public function nextId(): int
     {
-        return $this->nextIdFrom($this->load());
+        return EntityDocument::nextIntId($this->load());
     }
 
     /**
@@ -122,12 +119,7 @@ final class FileRepository implements RepositoryInterface, PagesResults
      */
     public function query(array $criteria): array
     {
-        $matches = array_filter(
-            $this->load(),
-            fn (array $row): bool => $this->matches($row, $criteria),
-        );
-
-        return array_values(array_map($this->hydrate(...), $matches));
+        return EntityDocument::queryEntities($this->entityClass, $this->load(), $criteria);
     }
 
     /**
@@ -143,68 +135,7 @@ final class FileRepository implements RepositoryInterface, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
-        self::assertBounds($limit, $offset);
-
-        $matches = array_values(array_filter(
-            $this->load(),
-            fn (array $row): bool => $this->matches($row, $criteria),
-        ));
-
-        return array_map($this->hydrate(...), \array_slice($matches, $offset, $limit));
-    }
-
-    /**
-     * Refuses a bound that has no meaning, where it is written.
-     *
-     * A negative limit or offset is a caller's bug — clamping it to zero would answer an empty page and
-     * let the bug travel.
-     */
-    private static function assertBounds(int $limit, int $offset): void
-    {
-        if ($limit < 0) {
-            throw new \InvalidArgumentException('A page limit cannot be negative, got ' . $limit . '.');
-        }
-
-        if ($offset < 0) {
-            throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
-        }
-    }
-
-    /**
-     * @param array<int|string, array<string,mixed>> $rows
-     */
-    private function nextIdFrom(array $rows): int
-    {
-        $intIds = array_filter(array_keys($rows), static fn (int|string $id): bool => is_int($id));
-
-        return $intIds === [] ? 1 : max($intIds) + 1;
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     * @param array<string,mixed> $criteria
-     */
-    private function matches(array $row, array $criteria): bool
-    {
-        foreach ($criteria as $key => $value) {
-            if (!array_key_exists($key, $row) || $row[$key] !== $value) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     *
-     * @return T
-     */
-    private function hydrate(array $row): EntityInterface
-    {
-        $entityClass = $this->entityClass;
-
-        return $entityClass::fromArray($row);
+        return EntityDocument::pageEntities($this->entityClass, $this->load(), $criteria, $limit, $offset);
     }
 
     /**
@@ -269,7 +200,7 @@ final class FileRepository implements RepositoryInterface, PagesResults
             [$rows, $result] = $mutation($this->decode((string) stream_get_contents($handle)));
 
             // Encode BEFORE truncating: if encoding throws, the file stays byte-untouched.
-            $json = json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            $json = EntityDocument::encodeJson($rows, pretty: true);
 
             ftruncate($handle, 0);
             rewind($handle);

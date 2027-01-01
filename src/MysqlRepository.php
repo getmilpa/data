@@ -106,7 +106,7 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
             ['id' => (string) $id],
         )->fetchColumn();
 
-        return \is_string($doc) ? $this->hydrate($this->decode($doc)) : null;
+        return \is_string($doc) ? $this->hydrateDoc($doc) : null;
     }
 
     /**
@@ -127,19 +127,11 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
-        $pdo = $this->pdo();
-
-        $pdo->beginTransaction();
-
-        try {
+        return $this->inTransaction(function () use ($entity): int|string {
             $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIdsLocked());
-
-            $row = $entity->toArray();
-            $row['id'] = $id;
-
             // Encode BEFORE writing: if encoding throws, the transaction rolls back with the
             // stored rows untouched — the same discipline as FileRepository's encode-before-truncate.
-            $doc = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            $doc = EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id));
 
             $this->run(
                 "INSERT INTO `{$this->table}` (id, doc) VALUES (:id, :doc)"
@@ -147,16 +139,8 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
                 ['id' => (string) $id, 'doc' => $doc],
             );
 
-            $pdo->commit();
-        } catch (\Throwable $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-
-            throw $e;
-        }
-
-        return $id;
+            return $id;
+        });
     }
 
     /**
@@ -176,10 +160,7 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
      */
     public function all(): array
     {
-        return array_map(
-            fn (string $doc): EntityInterface => $this->hydrate($this->decode($doc)),
-            $this->docs(),
-        );
+        return array_map($this->hydrateDoc(...), $this->docs());
     }
 
     /**
@@ -207,12 +188,7 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
      */
     public function query(array $criteria): array
     {
-        $matches = array_filter(
-            array_map($this->decode(...), $this->docs()),
-            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
-        );
-
-        return array_values(array_map($this->hydrate(...), $matches));
+        return EntityDocument::queryEntities($this->entityClass, array_map($this->decode(...), $this->docs()), $criteria);
     }
 
     /**
@@ -231,21 +207,41 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
-        self::assertBounds($limit, $offset);
+        EntityDocument::assertPageBounds($limit, $offset);
 
         if ($criteria === []) {
-            return array_map(
-                fn (string $doc): EntityInterface => $this->hydrate($this->decode($doc)),
-                $this->boundedDocs($limit, $offset),
-            );
+            return array_map($this->hydrateDoc(...), $this->boundedDocs($limit, $offset));
         }
 
-        $matches = array_values(array_filter(
-            array_map($this->decode(...), $this->docs()),
-            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
-        ));
+        return EntityDocument::pageEntities($this->entityClass, array_map($this->decode(...), $this->docs()), $criteria, $limit, $offset);
+    }
 
-        return array_map($this->hydrate(...), \array_slice($matches, $offset, $limit));
+    /**
+     * Runs `$operation` inside a MySQL transaction, rolling back cleanly on failure.
+     *
+     * @template R
+     *
+     * @param callable(): R $operation
+     *
+     * @return R
+     */
+    private function inTransaction(callable $operation): mixed
+    {
+        $pdo = $this->pdo();
+        $pdo->beginTransaction();
+
+        try {
+            $result = $operation();
+            $pdo->commit();
+
+            return $result;
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+
+            throw $e;
+        }
     }
 
     /**
@@ -270,32 +266,11 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
     }
 
     /**
-     * Refuses a bound that has no meaning, where it is written.
-     *
-     * A negative limit or offset is a caller's bug — clamping it to zero would answer an empty page and
-     * let the bug travel.
-     */
-    private static function assertBounds(int $limit, int $offset): void
-    {
-        if ($limit < 0) {
-            throw new \InvalidArgumentException('A page limit cannot be negative, got ' . $limit . '.');
-        }
-
-        if ($offset < 0) {
-            throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
-        }
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     *
      * @return T
      */
-    private function hydrate(array $row): EntityInterface
+    private function hydrateDoc(string $doc): EntityInterface
     {
-        $entityClass = $this->entityClass;
-
-        return $entityClass::fromArray($row);
+        return EntityDocument::hydrate($this->entityClass, $this->decode($doc));
     }
 
     /**
@@ -307,15 +282,7 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
      */
     private function decode(string $doc): array
     {
-        $row = json_decode($doc, true);
-
-        if (!\is_array($row)) {
-            throw new \RuntimeException(
-                "Corrupt document in MySQL table '{$this->table}': expected a JSON object, got: {$doc}",
-            );
-        }
-
-        return $row;
+        return EntityDocument::decodeObject($doc, "MySQL table '{$this->table}'");
     }
 
     /**

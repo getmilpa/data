@@ -101,7 +101,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
             ['id' => (string) $id],
         )->fetchColumn();
 
-        return \is_string($doc) ? $this->hydrate($this->decode($doc)) : null;
+        return \is_string($doc) ? $this->hydrateDoc($doc) : null;
     }
 
     /**
@@ -116,19 +116,11 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
-        $pdo = $this->pdo();
-
-        $pdo->exec('BEGIN IMMEDIATE');
-
-        try {
+        return $this->inImmediateTransaction(function () use ($entity): int|string {
             $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIds());
-
-            $row = $entity->toArray();
-            $row['id'] = $id;
-
             // Encode BEFORE writing: if encoding throws, the transaction rolls back with the
             // stored rows untouched — the same discipline as FileRepository's encode-before-truncate.
-            $doc = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            $doc = EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id));
 
             $this->run(
                 "INSERT INTO \"{$this->table}\" (id, doc) VALUES (:id, :doc)"
@@ -136,14 +128,8 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
                 ['id' => (string) $id, 'doc' => $doc],
             );
 
-            $pdo->exec('COMMIT');
-        } catch (\Throwable $e) {
-            $pdo->exec('ROLLBACK');
-
-            throw $e;
-        }
-
-        return $id;
+            return $id;
+        });
     }
 
     /**
@@ -163,10 +149,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function all(): array
     {
-        return array_map(
-            fn (string $doc): EntityInterface => $this->hydrate($this->decode($doc)),
-            $this->docs(),
-        );
+        return array_map($this->hydrateDoc(...), $this->docs());
     }
 
     /**
@@ -194,12 +177,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function query(array $criteria): array
     {
-        $matches = array_filter(
-            array_map($this->decode(...), $this->docs()),
-            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
-        );
-
-        return array_values(array_map($this->hydrate(...), $matches));
+        return EntityDocument::queryEntities($this->entityClass, array_map($this->decode(...), $this->docs()), $criteria);
     }
 
     /**
@@ -218,21 +196,41 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
-        self::assertBounds($limit, $offset);
+        EntityDocument::assertPageBounds($limit, $offset);
 
         if ($criteria === []) {
-            return array_map(
-                fn (string $doc): EntityInterface => $this->hydrate($this->decode($doc)),
-                $this->boundedDocs($limit, $offset),
-            );
+            return array_map($this->hydrateDoc(...), $this->boundedDocs($limit, $offset));
         }
 
-        $matches = array_values(array_filter(
-            array_map($this->decode(...), $this->docs()),
-            static fn (array $row): bool => SqlDocumentTable::matches($row, $criteria),
-        ));
+        return EntityDocument::pageEntities($this->entityClass, array_map($this->decode(...), $this->docs()), $criteria, $limit, $offset);
+    }
 
-        return array_map($this->hydrate(...), \array_slice($matches, $offset, $limit));
+    /**
+     * Runs `$operation` inside an immediate SQLite transaction, rolling back cleanly on failure.
+     *
+     * @template R
+     *
+     * @param callable(): R $operation
+     *
+     * @return R
+     */
+    private function inImmediateTransaction(callable $operation): mixed
+    {
+        $pdo = $this->pdo();
+        $pdo->exec('BEGIN IMMEDIATE');
+
+        try {
+            $result = $operation();
+            $pdo->exec('COMMIT');
+
+            return $result;
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->exec('ROLLBACK');
+            }
+
+            throw $e;
+        }
     }
 
     /**
@@ -257,32 +255,11 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     }
 
     /**
-     * Refuses a bound that has no meaning, where it is written.
-     *
-     * A negative limit or offset is a caller's bug — clamping it to zero would answer an empty page and
-     * let the bug travel.
-     */
-    private static function assertBounds(int $limit, int $offset): void
-    {
-        if ($limit < 0) {
-            throw new \InvalidArgumentException('A page limit cannot be negative, got ' . $limit . '.');
-        }
-
-        if ($offset < 0) {
-            throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
-        }
-    }
-
-    /**
-     * @param array<string,mixed> $row
-     *
      * @return T
      */
-    private function hydrate(array $row): EntityInterface
+    private function hydrateDoc(string $doc): EntityInterface
     {
-        $entityClass = $this->entityClass;
-
-        return $entityClass::fromArray($row);
+        return EntityDocument::hydrate($this->entityClass, $this->decode($doc));
     }
 
     /**
@@ -293,15 +270,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     private function decode(string $doc): array
     {
-        $row = json_decode($doc, true);
-
-        if (!\is_array($row)) {
-            throw new \RuntimeException(
-                "Corrupt document in SQLite table '{$this->table}' ({$this->dbPath}): expected a JSON object, got: {$doc}",
-            );
-        }
-
-        return $row;
+        return EntityDocument::decodeObject($doc, "SQLite table '{$this->table}' ({$this->dbPath})");
     }
 
     /**
@@ -379,16 +348,8 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
             );
         }
 
-        $dir = \dirname($this->dbPath);
-        // The failure is handled right below, with a message naming the
-        // directory and what to do about it; PHP's own warning adds nothing
-        // and reaches a log the caller may never read.
-        if (!$readOnly && !is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
-            throw new \RuntimeException(
-                "Unable to create database directory: {$dir}" . PHP_EOL
-                . 'Why it matters: SQLite keeps the whole database in one file, and that file cannot exist until its directory does.' . PHP_EOL
-                . "Fixes: create the directory yourself (mkdir -p {$dir}), fix the permissions that stopped PHP from creating it, or point SqliteRepository at a writable path.",
-            );
+        if (!$readOnly) {
+            $this->ensureDirectory();
         }
 
         $options = [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION];
@@ -414,5 +375,20 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         $pdo->exec('PRAGMA busy_timeout = 5000');
 
         return $pdo;
+    }
+
+    private function ensureDirectory(): void
+    {
+        $dir = \dirname($this->dbPath);
+        // The failure is handled right below, with a message naming the
+        // directory and what to do about it; PHP's own warning adds nothing
+        // and reaches a log the caller may never read.
+        if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+            throw new \RuntimeException(
+                "Unable to create database directory: {$dir}" . PHP_EOL
+                . 'Why it matters: SQLite keeps the whole database in one file, and that file cannot exist until its directory does.' . PHP_EOL
+                . "Fixes: create the directory yourself (mkdir -p {$dir}), fix the permissions that stopped PHP from creating it, or point SqliteRepository at a writable path.",
+            );
+        }
     }
 }

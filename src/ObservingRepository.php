@@ -124,16 +124,11 @@ final class ObservingRepository implements RepositoryInterface, PagesResults
     public function page(array $criteria, int $limit, int $offset = 0): array
     {
         if ($this->inner instanceof PagesResults) {
+            /** @var list<T> */
             return $this->inner->page($criteria, $limit, $offset);
         }
 
-        if ($limit < 0) {
-            throw new \InvalidArgumentException('A page limit cannot be negative, got ' . $limit . '.');
-        }
-
-        if ($offset < 0) {
-            throw new \InvalidArgumentException('A page offset cannot be negative, got ' . $offset . '.');
-        }
+        EntityDocument::assertPageBounds($limit, $offset);
 
         return \array_slice($this->inner->query($criteria), $offset, $limit);
     }
