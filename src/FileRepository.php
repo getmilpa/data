@@ -331,34 +331,54 @@ final class FileRepository implements AtomicRepository, PagesResults
     }
 
     /**
-     * Encodes and writes `$rows` to an already exclusively-locked file handle, verifying complete
-     * byte delivery and restoring `$originalRaw` on any short write or flush error.
+     * Encodes and writes `$rows` in place on the single exclusively-locked file handle (no sibling
+     * temp/lock files), verifying complete delivery before shrinking and restoring only modified
+     * prefix bytes on any I/O failure or throwing error handler — preserving files larger than
+     * `RLIMIT_FSIZE`.
      *
      * @param resource                                $handle
      * @param array<int|string, array<string, mixed>> $rows
      */
     private function writeLocked($handle, array $rows, string $originalRaw): void
     {
-        // Encode BEFORE truncating: if encoding throws, the file stays byte-untouched.
+        // Encode BEFORE touching disk: if encoding throws, the file stays byte-untouched.
         $json = EntityDocument::encodeJson($rows, pretty: true);
+        $total = \strlen($json);
 
-        if (!@ftruncate($handle, 0) || !@rewind($handle)) {
-            throw new \RuntimeException("Unable to prepare data file for write: {$this->file}");
-        }
+        @stream_set_write_buffer($handle, 0);
 
-        if (!$this->writeAll($handle, $json)) {
+        try {
+            if (!@rewind($handle)) {
+                throw new \RuntimeException("Unable to rewind data file: {$this->file}");
+            }
+
+            $this->writeBytes($handle, $json);
+
+            if (!@ftruncate($handle, $total) || !@fflush($handle)) {
+                throw new \RuntimeException("Unable to finalize data file: {$this->file}");
+            }
+
+            $stat = fstat($handle);
+            if ($stat === false || $stat['size'] !== $total) {
+                throw new \RuntimeException("Unable to write complete data file: {$this->file}");
+            }
+        } catch (\Throwable $writeFailure) {
             $this->restoreOriginal($handle, $originalRaw);
 
-            throw new \RuntimeException("Unable to write complete data file: {$this->file}");
+            if ($writeFailure instanceof \RuntimeException) {
+                throw $writeFailure;
+            }
+
+            throw new \RuntimeException("Unable to write complete data file: {$this->file}", 0, $writeFailure);
         }
     }
 
     /**
-     * Writes every byte of `$bytes`, flushes, and confirms the resulting file size matches.
+     * Writes every byte of `$bytes` to `$handle`, throwing on any short write or zero-progress call.
      *
      * @param resource $handle
      */
-    private function writeAll($handle, string $bytes): bool
+    private function writeBytes($handle, string $bytes): void
     {
         $total = \strlen($bytes);
         $written = 0;
@@ -366,47 +386,79 @@ final class FileRepository implements AtomicRepository, PagesResults
         while ($written < $total) {
             $chunk = @fwrite($handle, substr($bytes, $written));
             if ($chunk === false || $chunk === 0) {
-                return false;
+                throw new \RuntimeException("Unable to write complete data file: {$this->file}");
             }
             $written += $chunk;
         }
-
-        if (!@fflush($handle)) {
-            return false;
-        }
-
-        $stat = fstat($handle);
-
-        return $stat !== false && $stat['size'] === $total;
     }
 
     /**
-     * Best-effort byte-for-byte restoration of `$originalRaw` after a short write or flush failure.
+     * Restores `$originalRaw` in place by rewriting only the minimal dirty prefix (so bytes beyond
+     * an `RLIMIT_FSIZE` cap remain untouched) and shrinking back to original length if the failed
+     * write extended the file.
      *
      * @param resource $handle
      */
     private function restoreOriginal($handle, string $originalRaw): void
     {
-        if (!@ftruncate($handle, 0) || !@rewind($handle)) {
-            return;
-        }
+        try {
+            if (!@rewind($handle)) {
+                return;
+            }
 
-        if ($originalRaw !== '') {
-            $this->writeAll($handle, $originalRaw);
-        } else {
+            $currentOnDisk = @stream_get_contents($handle);
+            $origLen = \strlen($originalRaw);
+            $curLen = $currentOnDisk === false ? null : \strlen($currentOnDisk);
+            $dirtyLen = $currentOnDisk === false
+                ? $origLen
+                : self::dirtyPrefixLength($currentOnDisk, $originalRaw);
+
+            if ($dirtyLen > 0) {
+                if (!@rewind($handle)) {
+                    return;
+                }
+                $this->writeBytes($handle, substr($originalRaw, 0, $dirtyLen));
+            }
+
+            if ($curLen === null || $curLen > $origLen) {
+                @ftruncate($handle, $origLen);
+            }
+
             @fflush($handle);
+        } catch (\Throwable) {
+            // Best-effort recovery must never mask the primary write failure.
         }
     }
 
     /**
-     * Decodes collection JSON, reserving `[]` strictly for an empty file and failing closed on
-     * truncated, non-JSON, or structurally malformed contents.
+     * Returns the length of the shortest prefix `[0..n)` that differs between `$current` and
+     * `$original` (or `strlen($original)` when `$current` is shorter than `$original`).
+     */
+    private static function dirtyPrefixLength(string $current, string $original): int
+    {
+        $origLen = \strlen($original);
+        if (\strlen($current) < $origLen) {
+            return $origLen;
+        }
+
+        for ($i = $origLen - 1; $i >= 0; --$i) {
+            if ($current[$i] !== $original[$i]) {
+                return $i + 1;
+            }
+        }
+
+        return 0;
+    }
+
+    /**
+     * Decodes collection JSON, reserving `[]` strictly for an empty or ASCII-whitespace-only file
+     * (`" \t\r\n"`) and failing closed on truncated, non-JSON, or structurally invalid rows.
      *
      * @return array<int|string, array<string,mixed>>
      */
     private function decode(string $json): array
     {
-        if (trim($json) === '') {
+        if (trim($json, " \t\r\n") === '') {
             return [];
         }
 
@@ -432,6 +484,15 @@ final class FileRepository implements AtomicRepository, PagesResults
                     "Corrupt row '{$key}' in data file '{$this->file}': expected a JSON object.",
                 );
             }
+
+            $rowId = $row['id'] ?? null;
+            if (!\is_int($rowId) && !\is_string($rowId)) {
+                throw new \RuntimeException(
+                    "Corrupt row '{$key}' in data file '{$this->file}': missing int|string 'id'.",
+                );
+            }
+
+            EntityDocument::assertKeyMatchesStoredId($key, $rowId);
         }
 
         /** @var array<int|string, array<string,mixed>> $data */

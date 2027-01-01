@@ -521,7 +521,7 @@ abstract class RepositoryContractTestCase extends TestCase
         }
 
         try {
-            $repo->transitionAll(static function (TestEntity $current) use ($repo): ?TestEntity {
+            $repo->transitionAll(static function (TestEntity $current) use ($repo): TestEntity {
                 $repo->find(2);
 
                 return $current;

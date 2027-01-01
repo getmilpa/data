@@ -55,13 +55,14 @@ final class EntityDocument
     }
 
     /**
-     * Encodes a row or collection to JSON, throwing on invalid UTF-8 or unencodable values.
+     * Encodes a row or collection to JSON, preserving zero-fraction floats (e.g. `1.0`) and
+     * throwing on invalid UTF-8 or unencodable values.
      *
      * @param array<int|string, mixed> $payload
      */
     public static function encodeJson(array $payload, bool $pretty = false): string
     {
-        $flags = \JSON_UNESCAPED_UNICODE | \JSON_THROW_ON_ERROR;
+        $flags = \JSON_UNESCAPED_UNICODE | \JSON_PRESERVE_ZERO_FRACTION | \JSON_THROW_ON_ERROR;
 
         return json_encode($payload, $pretty ? $flags | \JSON_PRETTY_PRINT : $flags);
     }

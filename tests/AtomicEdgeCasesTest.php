@@ -20,6 +20,7 @@ use Milpa\Data\FileRepository;
 use Milpa\Data\InMemoryRepository;
 use Milpa\Data\ObservingRepository;
 use Milpa\Data\SqliteRepository;
+use Milpa\Data\Tests\Fixtures\FloatTestEntity;
 use Milpa\Data\Tests\Fixtures\MutableTestEntity;
 use Milpa\Data\WriteEvent;
 use Milpa\Data\WriteObserverInterface;
@@ -238,6 +239,61 @@ final class AtomicEdgeCasesTest extends TestCase
         self::assertSame('published', $result->status);
         self::assertSame('published', $repo->find(1)?->status);
         self::assertSame('Two', $repo->find(2)?->name);
+    }
+
+    #[DataProvider('backends')]
+    public function testZeroFractionFloatValuesPreserveStrictTypeAcrossReadsQueriesAndTransitions(string $driver): void
+    {
+        $recorder = $this->createRecorder();
+        $repo = new ObservingRepository(
+            $this->createFloatRepository($driver),
+            FloatTestEntity::class,
+            $recorder,
+        );
+
+        $repo->save(new FloatTestEntity(1, 1.0, 1));
+        $recorder->reset();
+
+        $found = $repo->find(1);
+        self::assertNotNull($found);
+        self::assertSame(1.0, $found->score);
+        self::assertSame(1, $found->count);
+        self::assertCount(1, $repo->query(['score' => 1.0]));
+        self::assertCount(0, $repo->query(['score' => 1]));
+        self::assertCount(1, $repo->page(['score' => 1.0], 10));
+        self::assertCount(0, $repo->page(['score' => 1], 10));
+
+        $updated = $repo->transition(1, static fn (?FloatTestEntity $e): FloatTestEntity => new FloatTestEntity(1, 2.0, 2));
+        self::assertNotNull($updated);
+        self::assertSame(2.0, $updated->score);
+        self::assertCount(1, $recorder->events);
+        self::assertInstanceOf(FloatTestEntity::class, $recorder->events[0]->entity);
+        self::assertSame(2.0, $recorder->events[0]->entity->score);
+        self::assertCount(1, $repo->query(['score' => 2.0]));
+        self::assertCount(0, $repo->query(['score' => 2]));
+
+        $batch = $repo->transitionAll(static fn (FloatTestEntity $e): FloatTestEntity => new FloatTestEntity($e->id, 3.0, $e->count + 1));
+        self::assertCount(1, $batch);
+        self::assertSame(3.0, $batch[0]->score);
+        self::assertCount(2, $recorder->events);
+        self::assertInstanceOf(FloatTestEntity::class, $recorder->events[1]->entity);
+        self::assertSame(3.0, $recorder->events[1]->entity->score);
+        self::assertSame(3.0, $repo->find(1)?->score);
+    }
+
+    /** @return AtomicRepository<FloatTestEntity> */
+    private function createFloatRepository(string $driver): AtomicRepository
+    {
+        return match ($driver) {
+            'memory' => new InMemoryRepository(FloatTestEntity::class),
+            'file' => new FileRepository($this->dir . '/float.json', FloatTestEntity::class),
+            'sqlite' => new SqliteRepository($this->dir . '/float.db', FloatTestEntity::class),
+            'observing-memory' => new ObservingRepository(
+                new InMemoryRepository(FloatTestEntity::class),
+                FloatTestEntity::class,
+            ),
+            default => throw new \InvalidArgumentException("Unknown test backend: {$driver}"),
+        };
     }
 
     /** @return AtomicRepository<MutableTestEntity> */

@@ -401,7 +401,8 @@ final class SqliteRepositoryTest extends RepositoryContractTestCase
         }
 
         self::assertSame(4, $second->save(new TestEntity(null, 'AfterBatchError', 'draft')));
-        self::assertSame('published', $repo->find(1)?->status);
+        $foundOne = $repo->find(1);
+        self::assertSame('published', $foundOne->status);
     }
 
     public function testTransitionAndTransitionAllRejectCorruptPhysicalKeyMismatch(): void

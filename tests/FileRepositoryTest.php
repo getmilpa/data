@@ -253,16 +253,22 @@ final class FileRepositoryTest extends RepositoryContractTestCase
 
         $repo = new FileRepository($this->path, TestEntity::class);
 
-        $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('null id');
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage("missing int|string 'id'");
 
         $repo->transitionAll(static fn (TestEntity $e): TestEntity => new TestEntity('bad', $e->name, 'published'));
     }
 
-    public function testCorruptNonEmptyJsonFailsClosedWithoutOverwritingOrNotifying(): void
+    public function testCorruptOrMalformedCollectionFilesFailClosedWithoutOverwritingOrNotifying(): void
     {
-        $corrupt = '{"1":{"id":1,"name":"truncated';
-        file_put_contents($this->path, $corrupt);
+        $corruptPayloads = [
+            'truncated json' => '{"1":{"id":1,"name":"truncated',
+            'single NUL byte' => "\x00",
+            'single VT byte' => "\x0B",
+            'nested empty list' => '[[]]',
+            'row missing id' => '{"1":{}}',
+            'row id disagrees with map key' => '{"1":{"id":2,"name":"Tampered","status":"draft"}}',
+        ];
 
         $events = [];
         $observer = new class ($events) implements \Milpa\Data\WriteObserverInterface {
@@ -276,126 +282,157 @@ final class FileRepositoryTest extends RepositoryContractTestCase
                 $this->events[] = $event;
             }
         };
+
         $repo = new \Milpa\Data\ObservingRepository(
             new FileRepository($this->path, TestEntity::class),
             TestEntity::class,
             $observer,
         );
 
-        $called = false;
-        foreach ([
-            static fn () => $repo->transition(1, static function (?TestEntity $e) use (&$called): TestEntity {
-                $called = true;
+        foreach ($corruptPayloads as $label => $corrupt) {
+            file_put_contents($this->path, $corrupt);
+            $called = false;
 
-                return new TestEntity(1, 'Overwrite', 'live');
-            }),
-            static fn () => $repo->transitionAll(static function (TestEntity $e) use (&$called): TestEntity {
-                $called = true;
+            $operations = [
+                'transition target 1' => static function () use ($repo, &$called): void {
+                    $repo->transition(1, static function (?TestEntity $e) use (&$called): TestEntity {
+                        $called = true;
 
-                return $e;
-            }),
-            static fn () => $repo->find(1),
-            static fn () => $repo->all(),
-        ] as $operation) {
-            try {
-                $operation();
-                $this->fail('Expected RuntimeException on corrupt JSON.');
-            } catch (\RuntimeException $error) {
-                $this->assertStringContainsString('Corrupt JSON', $error->getMessage());
+                        return new TestEntity(1, 'Overwrite', 'live');
+                    });
+                },
+                'transition unrelated id 3' => static function () use ($repo, &$called): void {
+                    $repo->transition(3, static function (?TestEntity $e) use (&$called): TestEntity {
+                        $called = true;
+
+                        return new TestEntity(3, 'InsertIntoCorrupt', 'live');
+                    });
+                },
+                'transitionAll' => static function () use ($repo, &$called): void {
+                    $repo->transitionAll(static function (TestEntity $e) use (&$called): TestEntity {
+                        $called = true;
+
+                        return $e;
+                    });
+                },
+                'find' => static function () use ($repo): void {
+                    $repo->find(1);
+                },
+                'all' => static function () use ($repo): void {
+                    $repo->all();
+                },
+            ];
+
+            foreach ($operations as $opName => $operation) {
+                try {
+                    $operation();
+                    $this->fail("Expected RuntimeException on {$label} during {$opName}.");
+                } catch (\RuntimeException) {
+                    // fail-closed rejection expected
+                }
             }
+
+            $this->assertFalse($called, "callback must never run against {$label}");
+            $this->assertSame($corrupt, (string) file_get_contents($this->path), "{$label} must stay byte-untouched");
         }
 
-        $this->assertFalse($called, 'callback must never run against corrupt JSON');
-        $this->assertSame($corrupt, (string) file_get_contents($this->path));
         $this->assertSame([], $events);
-    }
 
-    public function testTransitionRejectsCorruptMapKeyMismatch(): void
-    {
-        file_put_contents($this->path, json_encode([
-            1 => ['id' => 2, 'name' => 'Tampered', 'status' => 'draft'],
-        ], \JSON_THROW_ON_ERROR));
+        // Positive control: prove the same spy flips to true on valid data and preserves 0 / '01' / '1'.
+        file_put_contents($this->path, '');
+        $repo->save(new TestEntity(0, 'Zero', 'draft'));
+        $repo->save(new TestEntity('01', 'LeadingZero', 'draft'));
+        $repo->save(new TestEntity('1', 'NumericString', 'draft'));
+        $called = false;
+        $updated = $repo->transition(0, static function (?TestEntity $e) use (&$called): ?TestEntity {
+            $called = true;
 
-        $repo = new FileRepository($this->path, TestEntity::class);
-
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('Corrupt storage entry');
-
-        $repo->transition(1, static fn (?TestEntity $e): ?TestEntity => $e);
+            return $e === null ? null : new TestEntity($e->id, 'ZeroUpdated', 'published');
+        });
+        $this->assertTrue($called, 'positive control: callback spy must trigger on valid collection');
+        $this->assertSame('ZeroUpdated', $updated?->name);
+        $this->assertSame('LeadingZero', $repo->find('01')?->name);
+        $this->assertSame('NumericString', $repo->find('1')?->name);
     }
 
     public function testShortWriteUnderFileSizeLimitThrowsRestoresOriginalAndEmitsZeroEvents(): void
     {
-        if (!\function_exists('posix_setrlimit') || !\defined('POSIX_RLIMIT_FSIZE') || !\function_exists('pcntl_signal') || !\defined('SIGXFSZ')) {
+        if (
+            !\function_exists('posix_getrlimit')
+            || !\function_exists('posix_setrlimit')
+            || !\defined('POSIX_RLIMIT_FSIZE')
+            || !\defined('POSIX_RLIMIT_INFINITY')
+            || !\function_exists('pcntl_signal')
+            || !\function_exists('pcntl_signal_get_handler')
+            || !\defined('SIGXFSZ')
+        ) {
             $this->markTestSkipped('RLIMIT_FSIZE test requires ext-posix and ext-pcntl.');
         }
 
-        $repo = new FileRepository($this->path, TestEntity::class);
-        $repo->save(new TestEntity(1, 'Original', 'draft'));
-        $originalBytes = (string) file_get_contents($this->path);
+        $limits = posix_getrlimit();
+        $soft = $limits['soft filesize'] === 'unlimited' ? POSIX_RLIMIT_INFINITY : (int) $limits['soft filesize'];
+        $hard = $limits['hard filesize'] === 'unlimited' ? POSIX_RLIMIT_INFINITY : (int) $limits['hard filesize'];
+        $prevSignal = pcntl_signal_get_handler(SIGXFSZ);
 
-        $workerScript = $this->path . '.worker.php';
-        $autoload = __DIR__ . '/../vendor/autoload.php';
-        file_put_contents($workerScript, <<<'PHP'
-            <?php
+        $cases = [
+            'small original (<=512B), standard warnings' => ['Original', false],
+            'small original (<=512B), throwing error handler' => ['Original', true],
+            'large original (>512B), standard warnings' => [str_repeat('A', 870), false],
+            'large original (>512B), throwing error handler' => [str_repeat('A', 870), true],
+        ];
 
-            declare(strict_types=1);
+        foreach ($cases as $label => [$seedName, $throwOnWarning]) {
+            @unlink($this->path);
+            $plainRepo = new FileRepository($this->path, TestEntity::class);
+            $plainRepo->save(new TestEntity(1, $seedName, 'draft'));
+            $originalBytes = (string) file_get_contents($this->path);
 
-            require $argv[1];
-
-            use Milpa\Data\EntityInterface;
-            use Milpa\Data\FileRepository;
-            use Milpa\Data\ObservingRepository;
-            use Milpa\Data\Tests\Fixtures\TestEntity;
-            use Milpa\Data\WriteEvent;
-            use Milpa\Data\WriteObserverInterface;
-
-            pcntl_signal(SIGXFSZ, SIG_IGN);
-            posix_setrlimit(POSIX_RLIMIT_FSIZE, 512, 512);
+            if (str_contains($label, 'large')) {
+                $this->assertGreaterThan(900, \strlen($originalBytes), 'large case must exceed 512B RLIMIT_FSIZE');
+            }
 
             $events = 0;
-            $observer = new class ($events) implements WriteObserverInterface {
+            $observer = new class ($events) implements \Milpa\Data\WriteObserverInterface {
                 public function __construct(private int &$events)
                 {
                 }
 
-                public function onWrite(WriteEvent $event): void
+                public function onWrite(\Milpa\Data\WriteEvent $event): void
                 {
                     ++$this->events;
                 }
             };
+            $repo = new \Milpa\Data\ObservingRepository($plainRepo, TestEntity::class, $observer);
 
-            $repo = new ObservingRepository(new FileRepository($argv[2], TestEntity::class), TestEntity::class, $observer);
+            pcntl_signal(SIGXFSZ, SIG_IGN);
+            $handlerInstalled = false;
+            if ($throwOnWarning) {
+                set_error_handler(static function (int $severity, string $message, string $errFile, int $line): never {
+                    throw new \ErrorException($message, 0, $severity, $errFile, $line);
+                });
+                $handlerInstalled = true;
+            }
+            $this->assertTrue(posix_setrlimit(POSIX_RLIMIT_FSIZE, 512, $hard));
 
-            $threw = false;
-            $message = '';
+            $caught = null;
             try {
-                $repo->transition(1, static fn (?TestEntity $e): TestEntity => new TestEntity(1, str_repeat('X', 1024), 'published'));
+                $repo->transition(1, static fn (?TestEntity $e): TestEntity => new TestEntity(1, str_repeat('X', 8192), 'published'));
             } catch (\RuntimeException $error) {
-                $threw = true;
-                $message = $error->getMessage();
+                $caught = $error;
+            } finally {
+                posix_setrlimit(POSIX_RLIMIT_FSIZE, $soft, $hard);
+                if ($handlerInstalled) {
+                    restore_error_handler();
+                }
+                pcntl_signal(SIGXFSZ, $prevSignal);
             }
 
-            echo json_encode(['threw' => $threw, 'message' => $message, 'events' => $events], JSON_THROW_ON_ERROR);
-            PHP);
-
-        $pipes = [];
-        $proc = proc_open([PHP_BINARY, $workerScript, $autoload, $this->path], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-        $this->assertIsResource($proc);
-        $stdout = (string) stream_get_contents($pipes[1]);
-        $stderr = (string) stream_get_contents($pipes[2]);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        $code = proc_close($proc);
-
-        $this->assertSame(0, $code, "child exited {$code}: {$stderr}");
-        $result = json_decode($stdout, true, 512, \JSON_THROW_ON_ERROR);
-        $this->assertIsArray($result);
-        $this->assertTrue($result['threw'], 'short write under 512B RLIMIT_FSIZE must throw RuntimeException');
-        $this->assertStringContainsString('Unable to write complete data file', (string) $result['message']);
-        $this->assertSame(0, $result['events'], 'failed short write must emit zero WriteEvents');
-        $this->assertSame($originalBytes, (string) file_get_contents($this->path), 'original valid JSON must be restored intact');
-        $this->assertSame('Original', (new FileRepository($this->path, TestEntity::class))->find(1)?->name);
+            $this->assertInstanceOf(\RuntimeException::class, $caught, "{$label}: short write under 512B RLIMIT_FSIZE must throw RuntimeException");
+            $this->assertStringContainsString('Unable to write complete data file', $caught->getMessage());
+            $this->assertSame(0, $events, "{$label}: failed short write must emit zero WriteEvents");
+            $this->assertSame($originalBytes, (string) file_get_contents($this->path), "{$label}: original bytes must be preserved intact");
+            $this->assertSame($seedName, (new FileRepository($this->path, TestEntity::class))->find(1)?->name);
+        }
     }
 
     public function testEightConcurrentProcessesRacingTransitionProduceExactlyOneWinnerAcrossThreeRaces(): void

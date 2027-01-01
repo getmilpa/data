@@ -209,7 +209,8 @@ final class ObservingRepositoryTest extends TestCase
 
     public function testPageFallbackWorksAndRejectsNegativeBoundsWhenInnerDoesNotImplementPagesResults(): void
     {
-        $bareInner = new class () implements RepositoryInterface {
+        /** @var RepositoryInterface<TestEntity> $bareInner */
+        $bareInner = new /** @implements RepositoryInterface<TestEntity> */ class () implements RepositoryInterface {
             /** @var list<TestEntity> */
             private array $items = [];
 
@@ -454,7 +455,8 @@ final class ObservingRepositoryTest extends TestCase
     public function testAtomicTransitionsFailClosedWhenInnerDoesNotImplementAtomicRepository(): void
     {
         $events = [];
-        $bareInner = new class () implements RepositoryInterface {
+        /** @var RepositoryInterface<TestEntity> $bareInner */
+        $bareInner = new /** @implements RepositoryInterface<TestEntity> */ class () implements RepositoryInterface {
             /** @return TestEntity|null */
             public function find(int|string $id): ?EntityInterface
             {
@@ -462,7 +464,7 @@ final class ObservingRepositoryTest extends TestCase
             }
 
             /** @param TestEntity $entity */
-            public function save(EntityInterface $entity): int|string
+            public function save(EntityInterface $entity): int
             {
                 return 1;
             }
@@ -493,9 +495,7 @@ final class ObservingRepositoryTest extends TestCase
             }
         };
 
-        /** @var RepositoryInterface<TestEntity> $typedInner */
-        $typedInner = $bareInner;
-        $repo = new ObservingRepository($typedInner, TestEntity::class, $this->recordingObserver($events));
+        $repo = new ObservingRepository($bareInner, TestEntity::class, $this->recordingObserver($events));
 
         try {
             $repo->transition(1, static fn (?TestEntity $e): ?TestEntity => null);
