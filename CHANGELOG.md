@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/getmilpa/data/compare/v0.6.0...v0.7.0) (2027-01-01)
+
+
+### Features
+
+* **repository:** add AtomicRepository transitions across all backends ([#41](https://github.com/getmilpa/data/issues/41)) ([491b6e5](https://github.com/getmilpa/data/commit/491b6e58aef0a1d7db9b8c99eef3b1af46e454d2))
+
 ## [0.6.0](https://github.com/getmilpa/data/compare/v0.5.0...v0.6.0) (2026-12-27)
 
 
