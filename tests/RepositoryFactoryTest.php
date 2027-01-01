@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace Milpa\Data\Tests;
 
+use Milpa\Data\AtomicRepository;
 use Milpa\Data\FileRepository;
 use Milpa\Data\InMemoryRepository;
 use Milpa\Data\MysqlRepository;
@@ -63,6 +64,7 @@ final class RepositoryFactoryTest extends TestCase
         $repo = RepositoryFactory::fromConfig(['driver' => 'memory'], TestEntity::class);
 
         $this->assertInstanceOf(InMemoryRepository::class, $repo);
+        $this->assertInstanceOf(AtomicRepository::class, $repo);
 
         // The entity class reached the constructor: a saved row rehydrates as a TestEntity.
         $id = $repo->save(new TestEntity(null, 'A', 'draft'));
@@ -116,6 +118,7 @@ final class RepositoryFactoryTest extends TestCase
         );
 
         $this->assertInstanceOf(MysqlRepository::class, $repo);
+        $this->assertInstanceOf(AtomicRepository::class, $repo);
     }
 
     public function testMysqlDriverBuiltFromConfigPersistsAgainstARealServer(): void

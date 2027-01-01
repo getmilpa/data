@@ -30,10 +30,10 @@ namespace Milpa\Data;
  *
  * @template T of EntityInterface
  *
- * @implements RepositoryInterface<T>
+ * @implements AtomicRepository<T>
  * @implements PagesResults<T>
  */
-final class FileRepository implements RepositoryInterface, PagesResults
+final class FileRepository implements AtomicRepository, PagesResults
 {
     /**
      * @param string          $file        path to the JSON collection file; its directory is created on first save if missing
@@ -87,6 +87,60 @@ final class FileRepository implements RepositoryInterface, PagesResults
             unset($rows[$id]);
 
             return [$rows, null];
+        });
+    }
+
+    /**
+     * Atomically reads one entity by `$id`, invokes `$transition`, and persists only if it returns
+     * a replacement entity — all inside one exclusive `flock` cycle. Returning `null` skips writing
+     * the file completely.
+     *
+     * @param callable(T|null): (T|null) $transition
+     *
+     * @return T|null
+     */
+    public function transition(int|string $id, callable $transition): ?EntityInterface
+    {
+        return $this->mutate(function (array $rows) use ($id, $transition): array {
+            $current = isset($rows[$id]) ? EntityDocument::hydrate($this->entityClass, $rows[$id]) : null;
+            $next = $transition($current);
+            if ($next === null) {
+                return [null, null];
+            }
+
+            $validated = EntityDocument::validateTransition($next, $this->entityClass, $id, $current);
+            $rows[$id] = EntityDocument::prepareRow($validated, $id);
+
+            return [$rows, $validated];
+        });
+    }
+
+    /**
+     * Atomically reads all stored entities in insertion order, invokes `$transition` for each, and
+     * persists only those returning a replacement entity — all inside one exclusive `flock` cycle.
+     * Returning `null` for every entity skips writing the file completely.
+     *
+     * @param callable(T): (T|null) $transition
+     *
+     * @return list<T>
+     */
+    public function transitionAll(callable $transition): array
+    {
+        if (!is_file($this->file)) {
+            return [];
+        }
+
+        return $this->mutate(function (array $rows) use ($transition): array {
+            [$updates, $transitioned] = EntityDocument::transitionRowMap($rows, $this->entityClass, $transition);
+            if ($updates === []) {
+                return [null, []];
+            }
+
+            foreach ($updates as $key => $row) {
+                $rows[$key] = $row;
+            }
+
+            return [$rows, $transitioned];
         });
     }
 
@@ -167,13 +221,13 @@ final class FileRepository implements RepositoryInterface, PagesResults
     }
 
     /**
-     * Runs `$mutation` over the freshly-read rows and persists the rows it returns, all under one
-     * exclusive lock held for the whole read-modify-write cycle — the lock is what turns two
-     * concurrent mutations into two sequential ones instead of a lost update.
+     * Runs `$mutation` over the freshly-read rows and persists the rows it returns when non-null,
+     * all under one exclusive lock held for the whole read-modify-write cycle — the lock is what
+     * turns two concurrent mutations into two sequential ones instead of a lost update.
      *
      * @template R
      *
-     * @param callable(array<int|string, array<string,mixed>>): array{array<int|string, array<string,mixed>>, R} $mutation rows in, `[rows to persist, result]` out
+     * @param callable(array<int|string, array<string,mixed>>): array{array<int|string, array<string,mixed>>|null, R} $mutation rows in, `[rows to persist or null, result]` out
      *
      * @return R the second element of the pair `$mutation` returned
      */
@@ -197,21 +251,35 @@ final class FileRepository implements RepositoryInterface, PagesResults
                 throw new \RuntimeException("Unable to lock data file: {$this->file}");
             }
 
+            rewind($handle);
             [$rows, $result] = $mutation($this->decode((string) stream_get_contents($handle)));
 
-            // Encode BEFORE truncating: if encoding throws, the file stays byte-untouched.
-            $json = EntityDocument::encodeJson($rows, pretty: true);
-
-            ftruncate($handle, 0);
-            rewind($handle);
-            fwrite($handle, $json);
-            fflush($handle);
+            if ($rows !== null) {
+                $this->writeLocked($handle, $rows);
+            }
 
             return $result;
         } finally {
             flock($handle, LOCK_UN);
             fclose($handle);
         }
+    }
+
+    /**
+     * Encodes and writes `$rows` to an already exclusively-locked file handle.
+     *
+     * @param resource                                $handle
+     * @param array<int|string, array<string, mixed>> $rows
+     */
+    private function writeLocked($handle, array $rows): void
+    {
+        // Encode BEFORE truncating: if encoding throws, the file stays byte-untouched.
+        $json = EntityDocument::encodeJson($rows, pretty: true);
+
+        ftruncate($handle, 0);
+        rewind($handle);
+        fwrite($handle, $json);
+        fflush($handle);
     }
 
     /**

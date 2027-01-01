@@ -16,20 +16,22 @@ namespace Milpa\Data;
 
 /**
  * Composable repository decorator that notifies {@see WriteObserverInterface} subscribers after
- * every committed `save()` or `delete()` while keeping all reads (`find`, `all`, `nextId`, `query`,
- * `page`) completely side-effect-free.
+ * every committed `save()`, `delete()`, `transition()`, or `transitionAll()` while keeping all
+ * reads (`find`, `all`, `nextId`, `query`, `page`) and no-op transitions completely
+ * side-effect-free.
  *
- * Notifications fire strictly AFTER the underlying backend succeeds: if the wrapped repository
- * throws during `save()` or `delete()`, no observer is called. On `delete()`, the event fires
- * whenever the backend call returns cleanly (even if the id was absent) so cache invalidators and
- * downstream consumers stay O(1) and race-free without an extra pre-delete read.
+ * Notifications fire strictly AFTER the underlying backend commits: if the wrapped repository
+ * throws during `save()`, `delete()`, `transition()`, or `transitionAll()`, no observer is called.
+ * On `delete()`, the event fires whenever the backend call returns cleanly (even if the id was
+ * absent) so cache invalidators and downstream consumers stay O(1) and race-free without an extra
+ * pre-delete read.
  *
  * @template T of EntityInterface
  *
- * @implements RepositoryInterface<T>
+ * @implements AtomicRepository<T>
  * @implements PagesResults<T>
  */
-final class ObservingRepository implements RepositoryInterface, PagesResults
+final class ObservingRepository implements AtomicRepository, PagesResults
 {
     /** @var list<WriteObserverInterface> */
     private readonly array $observers;
@@ -82,6 +84,43 @@ final class ObservingRepository implements RepositoryInterface, PagesResults
     }
 
     /**
+     * Atomically transitions the entity stored under `$id` through the inner repository, then
+     * notifies all observers strictly after commit when a replacement entity was persisted.
+     *
+     * @param callable(T|null): (T|null) $transition
+     *
+     * @return T|null
+     */
+    public function transition(int|string $id, callable $transition): ?EntityInterface
+    {
+        $persisted = $this->atomicInner()->transition($id, $transition);
+        if ($persisted !== null) {
+            $this->notify(new WriteEvent(WriteKind::Saved, $this->entityClass, $id, $persisted));
+        }
+
+        return $persisted;
+    }
+
+    /**
+     * Atomically transitions stored entities through the inner repository, then notifies all
+     * observers in insertion order strictly after commit — only for entities that transitioned.
+     *
+     * @param callable(T): (T|null) $transition
+     *
+     * @return list<T>
+     */
+    public function transitionAll(callable $transition): array
+    {
+        $persisted = $this->atomicInner()->transitionAll($transition);
+        foreach ($persisted as $entity) {
+            $entityId = EntityDocument::requireStoredId($entity);
+            $this->notify(new WriteEvent(WriteKind::Saved, $this->entityClass, $entityId, $entity));
+        }
+
+        return $persisted;
+    }
+
+    /**
      * Every stored entity, in insertion order.
      *
      * @return list<T>
@@ -131,6 +170,28 @@ final class ObservingRepository implements RepositoryInterface, PagesResults
         EntityDocument::assertPageBounds($limit, $offset);
 
         return \array_slice($this->inner->query($criteria), $offset, $limit);
+    }
+
+    /**
+     * Returns the inner repository as an {@see AtomicRepository}, failing closed if it does not
+     * support atomic transitions.
+     *
+     * @return AtomicRepository<T>
+     */
+    private function atomicInner(): AtomicRepository
+    {
+        if (!$this->inner instanceof AtomicRepository) {
+            throw new \LogicException(sprintf(
+                'ObservingRepository cannot run atomic transitions because %s does not implement %s.',
+                $this->inner::class,
+                AtomicRepository::class,
+            ));
+        }
+
+        /** @var AtomicRepository<T> $inner */
+        $inner = $this->inner;
+
+        return $inner;
     }
 
     /**

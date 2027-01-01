@@ -42,10 +42,10 @@ namespace Milpa\Data;
  *
  * @template T of EntityInterface
  *
- * @implements RepositoryInterface<T>
+ * @implements AtomicRepository<T>
  * @implements PagesResults<T>
  */
-final class SqliteRepository implements RepositoryInterface, PagesResults
+final class SqliteRepository implements AtomicRepository, PagesResults
 {
     private ?\PDO $pdo = null;
 
@@ -116,19 +116,13 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
-        return $this->inImmediateTransaction(function () use ($entity): int|string {
+        return $this->inImmediateTransaction(function () use ($entity): array {
             $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIds());
             // Encode BEFORE writing: if encoding throws, the transaction rolls back with the
             // stored rows untouched — the same discipline as FileRepository's encode-before-truncate.
-            $doc = EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id));
+            $this->upsert($id, EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id)));
 
-            $this->run(
-                "INSERT INTO \"{$this->table}\" (id, doc) VALUES (:id, :doc)"
-                . ' ON CONFLICT(id) DO UPDATE SET doc = excluded.doc',
-                ['id' => (string) $id, 'doc' => $doc],
-            );
-
-            return $id;
+            return [true, $id];
         });
     }
 
@@ -138,6 +132,80 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     public function delete(int|string $id): void
     {
         $this->run("DELETE FROM \"{$this->table}\" WHERE id = :id", ['id' => (string) $id]);
+    }
+
+    /**
+     * Atomically reads one entity by `$id`, invokes `$transition`, and persists only if it returns
+     * a replacement entity — inside one `BEGIN IMMEDIATE` transaction so concurrent processes
+     * serialize cleanly. Returning `null` rolls back without writing.
+     *
+     * @param callable(T|null): (T|null) $transition
+     *
+     * @return T|null
+     */
+    public function transition(int|string $id, callable $transition): ?EntityInterface
+    {
+        return $this->inImmediateTransaction(function () use ($id, $transition): array {
+            $doc = $this->run(
+                "SELECT doc FROM \"{$this->table}\" WHERE id = :id",
+                ['id' => (string) $id],
+            )->fetchColumn();
+
+            $result = EntityDocument::transitionSqlRow(
+                \is_string($doc) ? $doc : null,
+                $this->entityClass,
+                $id,
+                $this->decode(...),
+                $transition,
+            );
+            if ($result === null) {
+                return [false, null];
+            }
+
+            $this->upsert($id, $result[0]);
+
+            return [true, $result[1]];
+        });
+    }
+
+    /**
+     * Atomically reads all stored entities in insertion order, invokes `$transition` for each, and
+     * updates only changed rows — inside one `BEGIN IMMEDIATE` transaction. Returning `null` for
+     * every entity rolls back without writing.
+     *
+     * @param callable(T): (T|null) $transition
+     *
+     * @return list<T>
+     */
+    public function transitionAll(callable $transition): array
+    {
+        return $this->inImmediateTransaction(function () use ($transition): array {
+            [$updates, $transitioned] = EntityDocument::transitionSqlBatch(
+                $this->docs(),
+                $this->entityClass,
+                $this->decode(...),
+                $transition,
+            );
+            if ($updates === []) {
+                return [false, []];
+            }
+
+            $statement = $this->prepare("UPDATE \"{$this->table}\" SET doc = :doc WHERE id = :id");
+            foreach ($updates as $update) {
+                $statement->execute($update);
+            }
+
+            return [true, $transitioned];
+        });
+    }
+
+    private function upsert(int|string $id, string $doc): void
+    {
+        $this->run(
+            "INSERT INTO \"{$this->table}\" (id, doc) VALUES (:id, :doc)"
+            . ' ON CONFLICT(id) DO UPDATE SET doc = excluded.doc',
+            ['id' => (string) $id, 'doc' => $doc],
+        );
     }
 
     /**
@@ -206,11 +274,12 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     }
 
     /**
-     * Runs `$operation` inside an immediate SQLite transaction, rolling back cleanly on failure.
+     * Runs `$operation` inside an immediate SQLite transaction, committing only when it returns
+     * `[true, $result]` and rolling back cleanly on no-op or failure.
      *
      * @template R
      *
-     * @param callable(): R $operation
+     * @param callable(): array{bool, R} $operation
      *
      * @return R
      */
@@ -220,8 +289,8 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
         $pdo->exec('BEGIN IMMEDIATE');
 
         try {
-            $result = $operation();
-            $pdo->exec('COMMIT');
+            [$commit, $result] = $operation();
+            $pdo->exec($commit ? 'COMMIT' : 'ROLLBACK');
 
             return $result;
         } catch (\Throwable $e) {
@@ -296,6 +365,19 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
     }
 
     /**
+     * Prepares `$sql` on the repository's SQLite connection.
+     */
+    private function prepare(string $sql): \PDOStatement
+    {
+        $statement = $this->pdo()->prepare($sql);
+        if ($statement === false) {
+            throw new \RuntimeException("Unable to prepare SQLite statement over: {$this->dbPath}");
+        }
+
+        return $statement;
+    }
+
+    /**
      * Prepares and executes `$sql` with `$params` bound — every value that touches SQL goes
      * through here as a bound parameter, never interpolated.
      *
@@ -303,11 +385,7 @@ final class SqliteRepository implements RepositoryInterface, PagesResults
      */
     private function run(string $sql, array $params = []): \PDOStatement
     {
-        $statement = $this->pdo()->prepare($sql);
-        if ($statement === false) {
-            throw new \RuntimeException("Unable to prepare SQLite statement over: {$this->dbPath}");
-        }
-
+        $statement = $this->prepare($sql);
         $statement->execute($params);
 
         return $statement;

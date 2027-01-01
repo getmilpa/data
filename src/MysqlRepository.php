@@ -46,10 +46,10 @@ namespace Milpa\Data;
  *
  * @template T of EntityInterface
  *
- * @implements RepositoryInterface<T>
+ * @implements AtomicRepository<T>
  * @implements PagesResults<T>
  */
-final class MysqlRepository implements RepositoryInterface, PagesResults
+final class MysqlRepository implements AtomicRepository, PagesResults
 {
     private ?\PDO $pdo = null;
 
@@ -127,19 +127,13 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
      */
     public function save(EntityInterface $entity): int|string
     {
-        return $this->inTransaction(function () use ($entity): int|string {
+        return $this->inTransaction(function () use ($entity): array {
             $id = $entity->id() ?? SqlDocumentTable::nextIdFrom($this->storedIdsLocked());
             // Encode BEFORE writing: if encoding throws, the transaction rolls back with the
             // stored rows untouched — the same discipline as FileRepository's encode-before-truncate.
-            $doc = EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id));
+            $this->upsert($id, EntityDocument::encodeJson(EntityDocument::prepareRow($entity, $id)));
 
-            $this->run(
-                "INSERT INTO `{$this->table}` (id, doc) VALUES (:id, :doc)"
-                . ' ON DUPLICATE KEY UPDATE doc = VALUES(doc)',
-                ['id' => (string) $id, 'doc' => $doc],
-            );
-
-            return $id;
+            return [true, $id];
         });
     }
 
@@ -149,6 +143,82 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
     public function delete(int|string $id): void
     {
         $this->run("DELETE FROM `{$this->table}` WHERE id = :id", ['id' => (string) $id]);
+    }
+
+    /**
+     * Atomically reads one entity by `$id` under `SELECT … FOR UPDATE`, invokes `$transition`, and
+     * persists only if it returns a replacement entity. Returning `null` rolls back without
+     * writing.
+     *
+     * @param callable(T|null): (T|null) $transition
+     *
+     * @return T|null
+     */
+    public function transition(int|string $id, callable $transition): ?EntityInterface
+    {
+        return $this->inTransaction(function () use ($id, $transition): array {
+            $doc = $this->run(
+                "SELECT doc FROM `{$this->table}` WHERE id = :id FOR UPDATE",
+                ['id' => (string) $id],
+            )->fetchColumn();
+
+            $result = EntityDocument::transitionSqlRow(
+                \is_string($doc) ? $doc : null,
+                $this->entityClass,
+                $id,
+                $this->decode(...),
+                $transition,
+            );
+            if ($result === null) {
+                return [false, null];
+            }
+
+            $this->upsert($id, $result[0]);
+
+            return [true, $result[1]];
+        });
+    }
+
+    /**
+     * Atomically reads all stored entities in insertion order under `SELECT … FOR UPDATE`, invokes
+     * `$transition` for each, and updates only changed rows. Returning `null` for every entity
+     * rolls back without writing.
+     *
+     * @param callable(T): (T|null) $transition
+     *
+     * @return list<T>
+     */
+    public function transitionAll(callable $transition): array
+    {
+        return $this->inTransaction(function () use ($transition): array {
+            /** @var list<string> $docs */
+            $docs = $this->run("SELECT doc FROM `{$this->table}` ORDER BY seq FOR UPDATE")->fetchAll(\PDO::FETCH_COLUMN);
+            [$updates, $transitioned] = EntityDocument::transitionSqlBatch(
+                $docs,
+                $this->entityClass,
+                $this->decode(...),
+                $transition,
+            );
+            if ($updates === []) {
+                return [false, []];
+            }
+
+            $statement = $this->prepare("UPDATE `{$this->table}` SET doc = :doc WHERE id = :id");
+            foreach ($updates as $update) {
+                $statement->execute($update);
+            }
+
+            return [true, $transitioned];
+        });
+    }
+
+    private function upsert(int|string $id, string $doc): void
+    {
+        $this->run(
+            "INSERT INTO `{$this->table}` (id, doc) VALUES (:id, :doc)"
+            . ' ON DUPLICATE KEY UPDATE doc = VALUES(doc)',
+            ['id' => (string) $id, 'doc' => $doc],
+        );
     }
 
     /**
@@ -217,11 +287,12 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
     }
 
     /**
-     * Runs `$operation` inside a MySQL transaction, rolling back cleanly on failure.
+     * Runs `$operation` inside a MySQL transaction, committing only when it returns
+     * `[true, $result]` and rolling back cleanly on no-op or failure.
      *
      * @template R
      *
-     * @param callable(): R $operation
+     * @param callable(): array{bool, R} $operation
      *
      * @return R
      */
@@ -231,8 +302,8 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
         $pdo->beginTransaction();
 
         try {
-            $result = $operation();
-            $pdo->commit();
+            [$commit, $result] = $operation();
+            $commit ? $pdo->commit() : $pdo->rollBack();
 
             return $result;
         } catch (\Throwable $e) {
@@ -321,6 +392,19 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
     }
 
     /**
+     * Prepares `$sql` on the repository's MySQL connection.
+     */
+    private function prepare(string $sql): \PDOStatement
+    {
+        $statement = $this->pdo()->prepare($sql);
+        if ($statement === false) {
+            throw new \RuntimeException("Unable to prepare MySQL statement over table '{$this->table}'");
+        }
+
+        return $statement;
+    }
+
+    /**
      * Prepares and executes `$sql` with `$params` bound — every value that touches SQL goes
      * through here as a bound parameter, never interpolated, and prepares are native (never
      * emulated), so values travel to the server out-of-band of the SQL text.
@@ -329,11 +413,7 @@ final class MysqlRepository implements RepositoryInterface, PagesResults
      */
     private function run(string $sql, array $params = []): \PDOStatement
     {
-        $statement = $this->pdo()->prepare($sql);
-        if ($statement === false) {
-            throw new \RuntimeException("Unable to prepare MySQL statement over table '{$this->table}'");
-        }
-
+        $statement = $this->prepare($sql);
         $statement->execute($params);
 
         return $statement;

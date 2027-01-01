@@ -21,10 +21,10 @@ namespace Milpa\Data;
  *
  * @template T of EntityInterface
  *
- * @implements RepositoryInterface<T>
+ * @implements AtomicRepository<T>
  * @implements PagesResults<T>
  */
-final class InMemoryRepository implements RepositoryInterface, PagesResults
+final class InMemoryRepository implements AtomicRepository, PagesResults
 {
     /** @var array<int|string, array<string,mixed>> */
     private array $rows = [];
@@ -67,6 +67,46 @@ final class InMemoryRepository implements RepositoryInterface, PagesResults
     public function delete(int|string $id): void
     {
         unset($this->rows[$id]);
+    }
+
+    /**
+     * Atomically reads one entity by `$id`, invokes `$transition`, and persists only if it returns
+     * a replacement entity. Returning `null` leaves memory untouched.
+     *
+     * @param callable(T|null): (T|null) $transition
+     *
+     * @return T|null
+     */
+    public function transition(int|string $id, callable $transition): ?EntityInterface
+    {
+        $current = isset($this->rows[$id]) ? EntityDocument::hydrate($this->entityClass, $this->rows[$id]) : null;
+        $next = $transition($current);
+        if ($next === null) {
+            return null;
+        }
+
+        $validated = EntityDocument::validateTransition($next, $this->entityClass, $id, $current);
+        $this->rows[$id] = EntityDocument::prepareRow($validated, $id);
+
+        return $validated;
+    }
+
+    /**
+     * Atomically reads all stored entities in insertion order, invokes `$transition` for each, and
+     * commits the changed rows only after every callback and validation succeeds.
+     *
+     * @param callable(T): (T|null) $transition
+     *
+     * @return list<T>
+     */
+    public function transitionAll(callable $transition): array
+    {
+        [$updates, $transitioned] = EntityDocument::transitionRowMap($this->rows, $this->entityClass, $transition);
+        foreach ($updates as $key => $row) {
+            $this->rows[$key] = $row;
+        }
+
+        return $transitioned;
     }
 
     /**

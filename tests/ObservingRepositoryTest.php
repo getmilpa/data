@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace Milpa\Data\Tests;
 
+use Milpa\Data\AtomicRepository;
 use Milpa\Data\EntityInterface;
 use Milpa\Data\FileRepository;
 use Milpa\Data\InMemoryRepository;
@@ -333,6 +334,174 @@ final class ObservingRepositoryTest extends TestCase
             }
             @rmdir($tmpDir);
         }
+    }
+
+    public function testTransitionAndTransitionAllEmitEventsStrictlyAfterCommitAndSkipNoOps(): void
+    {
+        $inner = new InMemoryRepository(TestEntity::class);
+        $inner->save(new TestEntity(1, 'One', 'draft'));
+        $inner->save(new TestEntity(2, 'Two', 'published'));
+        $inner->save(new TestEntity(3, 'Three', 'draft'));
+
+        $events = [];
+        $observedInnerStates = [];
+        $observer = new class ($inner, $events, $observedInnerStates) implements WriteObserverInterface {
+            /**
+             * @param InMemoryRepository<TestEntity>    $inner
+             * @param list<WriteEvent<EntityInterface>> $events
+             * @param list<array<int|string, string>>   $observedInnerStates
+             */
+            public function __construct(
+                private InMemoryRepository $inner,
+                private array &$events,
+                private array &$observedInnerStates,
+            ) {
+            }
+
+            public function onWrite(WriteEvent $event): void
+            {
+                $this->events[] = $event;
+                $snapshot = [];
+                foreach ($this->inner->all() as $row) {
+                    $snapshot[$row->id()] = $row->status;
+                }
+                $this->observedInnerStates[] = $snapshot;
+            }
+        };
+
+        $repo = new ObservingRepository($inner, TestEntity::class, $observer);
+
+        // No-op transition emits zero events.
+        self::assertNull($repo->transition(1, static fn (?TestEntity $e): ?TestEntity => null));
+        self::assertNull($repo->transition('missing', static fn (?TestEntity $e): ?TestEntity => null));
+        self::assertSame([], $repo->transitionAll(static fn (TestEntity $e): ?TestEntity => null));
+        self::assertSame([], $events);
+
+        // Single transition commits before notifying observers.
+        $transitioned = $repo->transition(1, static fn (?TestEntity $e): ?TestEntity => $e === null
+            ? null
+            : new TestEntity($e->id, 'One-v2', 'review'));
+        self::assertNotNull($transitioned);
+        self::assertCount(1, $events);
+        self::assertSame(WriteKind::Saved, $events[0]->kind);
+        self::assertSame(1, $events[0]->id);
+        self::assertSame($transitioned, $events[0]->entity);
+        self::assertSame('review', $observedInnerStates[0][1]);
+
+        // Batch transition emits events only for transitioned entities, AFTER the whole batch commits.
+        $batch = $repo->transitionAll(static fn (TestEntity $e): ?TestEntity => $e->status !== 'published'
+            ? new TestEntity($e->id, $e->name, 'published')
+            : null);
+        self::assertCount(2, $batch);
+        self::assertCount(3, $events);
+        self::assertSame([1, 3], [$events[1]->id, $events[2]->id]);
+        self::assertSame([1 => 'published', 2 => 'published', 3 => 'published'], $observedInnerStates[1]);
+        self::assertSame([1 => 'published', 2 => 'published', 3 => 'published'], $observedInnerStates[2]);
+
+        // Atomic insert-if-absent via transition() also emits Saved after commit.
+        $inserted = $repo->transition('slot-9', static fn (?TestEntity $e): ?TestEntity => $e === null
+            ? new TestEntity('slot-9', 'Created', 'open')
+            : null);
+        self::assertNotNull($inserted);
+        self::assertCount(4, $events);
+        self::assertSame(WriteKind::Saved, $events[3]->kind);
+        self::assertSame('slot-9', $events[3]->id);
+        self::assertSame($inserted, $events[3]->entity);
+    }
+
+    public function testFailedOrInvalidTransitionsNeverNotifyObservers(): void
+    {
+        $events = [];
+        $inner = new InMemoryRepository(TestEntity::class);
+        $inner->save(new TestEntity(1, 'One', 'draft'));
+        $inner->save(new TestEntity(2, 'Two', 'draft'));
+
+        $repo = new ObservingRepository($inner, TestEntity::class, $this->recordingObserver($events));
+
+        try {
+            $repo->transition(1, static function (?TestEntity $e): ?TestEntity {
+                throw new \RuntimeException('abort single');
+            });
+            self::fail('Expected exception from transition().');
+        } catch (\RuntimeException $error) {
+            self::assertSame('abort single', $error->getMessage());
+        }
+
+        try {
+            $repo->transition(1, static fn (?TestEntity $e): TestEntity => new TestEntity(99, 'Wrong', 'live'));
+            self::fail('Expected mismatched id exception.');
+        } catch (\InvalidArgumentException) {
+            // expected
+        }
+
+        try {
+            $repo->transitionAll(static function (TestEntity $e): ?TestEntity {
+                if ($e->id === 2) {
+                    throw new \RuntimeException('abort batch');
+                }
+
+                return new TestEntity($e->id, $e->name, 'published');
+            });
+            self::fail('Expected exception from transitionAll().');
+        } catch (\RuntimeException $error) {
+            self::assertSame('abort batch', $error->getMessage());
+        }
+
+        self::assertSame([], $events, 'Rolled-back transitions must emit zero observer events.');
+        self::assertSame(['draft', 'draft'], array_map(static fn (TestEntity $e): string => $e->status, $inner->all()));
+    }
+
+    public function testAtomicTransitionsFailClosedWhenInnerDoesNotImplementAtomicRepository(): void
+    {
+        $events = [];
+        $bareInner = new class () implements RepositoryInterface {
+            public function find(int|string $id): ?EntityInterface
+            {
+                return null;
+            }
+
+            public function save(EntityInterface $entity): int|string
+            {
+                return 1;
+            }
+
+            public function delete(int|string $id): void
+            {
+            }
+
+            public function all(): array
+            {
+                return [];
+            }
+
+            public function nextId(): int|string
+            {
+                return 1;
+            }
+
+            public function query(array $criteria): array
+            {
+                return [];
+            }
+        };
+
+        $repo = new ObservingRepository($bareInner, TestEntity::class, $this->recordingObserver($events));
+
+        try {
+            $repo->transition(1, static fn (?TestEntity $e): ?TestEntity => null);
+            self::fail('Expected LogicException when inner repository is not atomic.');
+        } catch (\LogicException $error) {
+            self::assertStringContainsString(AtomicRepository::class, $error->getMessage());
+        }
+
+        try {
+            $repo->transitionAll(static fn (TestEntity $e): ?TestEntity => null);
+            self::fail('Expected LogicException when inner repository is not atomic.');
+        } catch (\LogicException $error) {
+            self::assertStringContainsString(AtomicRepository::class, $error->getMessage());
+        }
+
+        self::assertSame([], $events);
     }
 
     /**

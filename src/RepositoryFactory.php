@@ -57,7 +57,7 @@ final class RepositoryFactory
      * @param class-string<T>             $entityClass the entity class the repository is bound to
      * @param WriteObserverInterface|null $observer    optional write observer; when provided, wraps the backend in {@see ObservingRepository}
      *
-     * @return RepositoryInterface<T>
+     * @return AtomicRepository<T>
      *
      * @throws \InvalidArgumentException when the driver is missing or unknown, or a driver-specific required key is absent
      */
@@ -65,7 +65,7 @@ final class RepositoryFactory
         array $storage,
         string $entityClass,
         ?WriteObserverInterface $observer = null,
-    ): RepositoryInterface {
+    ): AtomicRepository {
         $repository = self::createBackend($storage, $entityClass);
 
         return $observer !== null
@@ -81,9 +81,9 @@ final class RepositoryFactory
      * @param array<string, mixed> $storage
      * @param class-string<T>      $entityClass
      *
-     * @return RepositoryInterface<T>
+     * @return AtomicRepository<T>
      */
-    private static function createBackend(array $storage, string $entityClass): RepositoryInterface
+    private static function createBackend(array $storage, string $entityClass): AtomicRepository
     {
         $driver = $storage['driver'] ?? null;
 

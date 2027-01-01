@@ -304,4 +304,177 @@ final class SqliteRepositoryTest extends RepositoryContractTestCase
             sprintf('a 20-row page cost %d bytes and the whole table cost %d — the LIMIT is not reaching the engine', $pageCost, $allCost),
         );
     }
+
+    public function testNoOpTransitionsNeverTouchDatabaseMtimeOrHash(): void
+    {
+        $repo = new SqliteRepository($this->path, TestEntity::class);
+        $repo->save(new TestEntity(1, 'A', 'draft'));
+        $repo->save(new TestEntity(2, 'B', 'published'));
+
+        $staleTime = time() - 60;
+        touch($this->path, $staleTime);
+        clearstatcache(true, $this->path);
+        $beforeMtime = filemtime($this->path);
+        $beforeHash = hash_file('sha256', $this->path);
+
+        self::assertNull($repo->transition(1, static fn (?TestEntity $e): ?TestEntity => null));
+        self::assertNull($repo->transition('missing', static fn (?TestEntity $e): ?TestEntity => null));
+        self::assertSame([], $repo->transitionAll(static fn (TestEntity $e): ?TestEntity => null));
+
+        clearstatcache(true, $this->path);
+        self::assertSame($beforeMtime, filemtime($this->path), 'no-op transitions must not modify the SQLite file');
+        self::assertSame($beforeHash, hash_file('sha256', $this->path));
+    }
+
+    public function testFailingJsonEncodeDuringTransitionsRollsBackCleanly(): void
+    {
+        $repo = new SqliteRepository($this->path, TestEntity::class);
+        $repo->save(new TestEntity(1, 'A', 'draft'));
+        $repo->save(new TestEntity(2, 'B', 'draft'));
+
+        try {
+            $repo->transition(1, static fn (?TestEntity $e): TestEntity => new TestEntity(1, "\xB1\x31", 'published'));
+            self::fail('Expected JsonException on malformed UTF-8 in transition().');
+        } catch (\JsonException) {
+            // expected
+        }
+
+        try {
+            $repo->transitionAll(static fn (TestEntity $e): TestEntity => $e->id === 2
+                ? new TestEntity(2, "\xB1\x31", 'published')
+                : new TestEntity($e->id, 'Updated', 'published'));
+            self::fail('Expected JsonException on malformed UTF-8 in transitionAll().');
+        } catch (\JsonException) {
+            // expected
+        }
+
+        $all = (new SqliteRepository($this->path, TestEntity::class))->all();
+        self::assertSame(['A', 'B'], array_map(static fn (TestEntity $e): string => $e->name, $all));
+        self::assertSame(['draft', 'draft'], array_map(static fn (TestEntity $e): string => $e->status, $all));
+    }
+
+    public function testEightConcurrentProcessesRacingTransitionProduceExactlyOneWinnerAcrossThreeRaces(): void
+    {
+        $workDir = sys_get_temp_dir() . '/milpa-data-sqlite-race-' . bin2hex(random_bytes(6));
+        mkdir($workDir, 0o700, true);
+        $autoload = __DIR__ . '/../vendor/autoload.php';
+        $workerScript = $workDir . '/worker.php';
+
+        file_put_contents($workerScript, <<<'PHP'
+            <?php
+
+            declare(strict_types=1);
+
+            require $argv[1];
+
+            use Milpa\Data\SqliteRepository;
+            use Milpa\Data\Tests\Fixtures\TestEntity;
+
+            [, , $dbPath, $goFile, $workerId, $entityId, $mode] = $argv;
+
+            touch("{$goFile}.{$workerId}.ready");
+            while (!is_file($goFile)) {
+                usleep(100);
+            }
+
+            $repo = new SqliteRepository($dbPath, TestEntity::class);
+            $result = $repo->transition($entityId, static function (?TestEntity $current) use ($entityId, $workerId, $mode): ?TestEntity {
+                if ($mode === 'insert') {
+                    return $current === null ? new TestEntity($entityId, 'winner-' . $workerId, 'claimed') : null;
+                }
+
+                if ($current === null || $current->status !== 'open') {
+                    return null;
+                }
+
+                return new TestEntity($current->id, 'winner-' . $workerId, 'claimed');
+            });
+
+            echo json_encode(['worker' => $workerId, 'won' => $result !== null ? 1 : 0], JSON_THROW_ON_ERROR);
+            PHP);
+
+        $childPhp = [PHP_BINARY];
+        $probePipes = [];
+        $probe = proc_open([PHP_BINARY, '-r', 'exit(extension_loaded("pdo_sqlite") ? 0 : 1);'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $probePipes);
+        if (\is_resource($probe)) {
+            fclose($probePipes[1]);
+            fclose($probePipes[2]);
+            if (proc_close($probe) !== 0) {
+                $childPhp = [PHP_BINARY, '-d', 'extension=pdo_sqlite'];
+            }
+        }
+
+        try {
+            $repo = new SqliteRepository($this->path, TestEntity::class);
+            $races = [
+                ['id' => 'race-0', 'mode' => 'update'],
+                ['id' => 'race-1', 'mode' => 'update'],
+                ['id' => 'race-2', 'mode' => 'insert'],
+            ];
+
+            foreach ($races as $raceIndex => $race) {
+                if ($race['mode'] === 'update') {
+                    $repo->save(new TestEntity($race['id'], 'unclaimed', 'open'));
+                }
+
+                $goFile = $workDir . '/go-' . $raceIndex;
+                $processes = [];
+                for ($w = 0; $w < 8; ++$w) {
+                    $pipes = [];
+                    $proc = proc_open(
+                        [...$childPhp, $workerScript, $autoload, $this->path, $goFile, (string) $w, $race['id'], $race['mode']],
+                        [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                        $pipes,
+                    );
+                    self::assertIsResource($proc, "worker {$w} failed to start");
+                    $processes[$w] = [$proc, $pipes[1], $pipes[2]];
+                }
+
+                $deadline = microtime(true) + 10.0;
+                for ($w = 0; $w < 8; ++$w) {
+                    while (!is_file("{$goFile}.{$w}.ready")) {
+                        if (microtime(true) > $deadline) {
+                            self::fail("worker {$w} never became ready for race {$raceIndex}");
+                        }
+                        usleep(100);
+                    }
+                }
+                touch($goFile);
+
+                $wins = [];
+                $winnerWorker = null;
+                foreach ($processes as $w => [$proc, $outPipe, $errPipe]) {
+                    $stdout = (string) stream_get_contents($outPipe);
+                    $stderr = (string) stream_get_contents($errPipe);
+                    fclose($outPipe);
+                    fclose($errPipe);
+                    $code = proc_close($proc);
+                    self::assertSame(0, $code, "race {$raceIndex} worker {$w} exited {$code}: {$stderr}");
+                    self::assertSame('', $stderr, "race {$raceIndex} worker {$w} emitted stderr: {$stderr}");
+
+                    $payload = json_decode($stdout, true, 512, \JSON_THROW_ON_ERROR);
+                    self::assertIsArray($payload);
+                    $won = (int) $payload['won'];
+                    $wins[] = $won;
+                    if ($won === 1) {
+                        $winnerWorker = (string) $payload['worker'];
+                    }
+                }
+
+                rsort($wins);
+                self::assertSame([1, 0, 0, 0, 0, 0, 0, 0], $wins, "race {$raceIndex} must have exactly one winner");
+                self::assertNotNull($winnerWorker);
+
+                $persisted = (new SqliteRepository($this->path, TestEntity::class))->find($race['id']);
+                self::assertNotNull($persisted);
+                self::assertSame('claimed', $persisted->status);
+                self::assertSame('winner-' . $winnerWorker, $persisted->name);
+            }
+        } finally {
+            foreach (glob($workDir . '/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($workDir);
+        }
+    }
 }

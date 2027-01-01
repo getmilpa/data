@@ -203,4 +203,172 @@ final class EntityDocument
 
         return $intIds === [] ? 1 : max($intIds) + 1;
     }
+
+    /**
+     * Returns the entity's non-null id, failing closed if a stored row carries no identity.
+     */
+    public static function requireStoredId(EntityInterface $entity): int|string
+    {
+        $id = $entity->id();
+        if ($id === null) {
+            throw new \InvalidArgumentException('Cannot transition a stored entity with a null id.');
+        }
+
+        return $id;
+    }
+
+    /**
+     * Validates that a non-null transition result matches `$entityClass` and `$expectedId` strictly.
+     *
+     * @template T of EntityInterface
+     *
+     * @param class-string<T> $entityClass
+     *
+     * @return T
+     */
+    public static function validateTransition(
+        mixed $candidate,
+        string $entityClass,
+        int|string $expectedId,
+        ?EntityInterface $current = null,
+    ): EntityInterface {
+        if (!$candidate instanceof $entityClass) {
+            throw new \InvalidArgumentException(sprintf(
+                'Transition must return an instance of %s or null, got %s.',
+                $entityClass,
+                get_debug_type($candidate),
+            ));
+        }
+
+        $nextId = $candidate->id();
+        if ($nextId === null) {
+            throw new \InvalidArgumentException(sprintf(
+                'Transition for id %s returned an entity with a null id.',
+                var_export($expectedId, true),
+            ));
+        }
+
+        if ($nextId !== $expectedId) {
+            throw new \InvalidArgumentException(sprintf(
+                'Transition for id %s returned an entity with mismatched id %s.',
+                var_export($expectedId, true),
+                var_export($nextId, true),
+            ));
+        }
+
+        if ($current !== null && $current->id() !== null && $current->id() !== $nextId) {
+            throw new \InvalidArgumentException(sprintf(
+                'Transition for stored id %s cannot change identity to %s.',
+                var_export($current->id(), true),
+                var_export($nextId, true),
+            ));
+        }
+
+        return $candidate;
+    }
+
+    /**
+     * Applies `$transition` across a keyed row map without mutating the input map on failure.
+     *
+     * @template T of EntityInterface
+     *
+     * @param array<int|string, array<string, mixed>> $rows
+     * @param class-string<T>                         $entityClass
+     * @param callable(T): (T|null)                   $transition
+     *
+     * @return array{array<int|string, array<string, mixed>>, list<T>}
+     */
+    public static function transitionRowMap(array $rows, string $entityClass, callable $transition): array
+    {
+        $updates = [];
+        $transitioned = [];
+
+        foreach ($rows as $key => $row) {
+            $current = self::hydrate($entityClass, $row);
+            $next = $transition($current);
+
+            if ($next === null) {
+                continue;
+            }
+
+            $expectedId = self::requireStoredId($current);
+            $validated = self::validateTransition($next, $entityClass, $expectedId, $current);
+            $updates[$key] = self::prepareRow($validated, $expectedId);
+            $transitioned[] = $validated;
+        }
+
+        return [$updates, $transitioned];
+    }
+
+    /**
+     * Evaluates one SQL single-row transition, returning `[encodedJson, validatedEntity]` or `null`
+     * when no transition occurred.
+     *
+     * @template T of EntityInterface
+     *
+     * @param class-string<T>                        $entityClass
+     * @param callable(string): array<string, mixed> $decode
+     * @param callable(T|null): (T|null)             $transition
+     *
+     * @return array{string, T}|null
+     */
+    public static function transitionSqlRow(
+        ?string $doc,
+        string $entityClass,
+        int|string $id,
+        callable $decode,
+        callable $transition,
+    ): ?array {
+        $current = $doc !== null ? self::hydrate($entityClass, $decode($doc)) : null;
+        $next = $transition($current);
+        if ($next === null) {
+            return null;
+        }
+
+        $validated = self::validateTransition($next, $entityClass, $id, $current);
+
+        return [self::encodeJson(self::prepareRow($validated, $id)), $validated];
+    }
+
+    /**
+     * Applies `$transition` to every encoded SQL document, validating and encoding every changed
+     * row before any SQL UPDATE executes so failures abort atomically.
+     *
+     * @template T of EntityInterface
+     *
+     * @param list<string>                           $docs
+     * @param class-string<T>                        $entityClass
+     * @param callable(string): array<string, mixed> $decode
+     * @param callable(T): (T|null)                  $transition
+     *
+     * @return array{list<array{id: string, doc: string}>, list<T>}
+     */
+    public static function transitionSqlBatch(
+        array $docs,
+        string $entityClass,
+        callable $decode,
+        callable $transition,
+    ): array {
+        $updates = [];
+        $transitioned = [];
+
+        foreach ($docs as $doc) {
+            $current = self::hydrate($entityClass, $decode($doc));
+            $next = $transition($current);
+
+            if ($next === null) {
+                continue;
+            }
+
+            $expectedId = self::requireStoredId($current);
+            $validated = self::validateTransition($next, $entityClass, $expectedId, $current);
+            $updates[] = [
+                'id' => (string) $expectedId,
+                'doc' => self::encodeJson(self::prepareRow($validated, $expectedId)),
+            ];
+            $transitioned[] = $validated;
+        }
+
+        return [$updates, $transitioned];
+    }
 }
